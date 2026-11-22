@@ -5,6 +5,20 @@ All notable changes to gobi are documented here. Format follows
 follow [SemVer](https://semver.org). Pre-1.0 minor versions may
 introduce breaking changes; check this file when upgrading.
 
+## [v0.5.10]
+
+### Fixed
+
+- **Polygons split at the antimeridian no longer lose a corner** when
+  the ring's closing edge (last vertex back to the first) is one that
+  crosses ±180°. That crossing's point on the meridian was dropped from
+  one half, cutting a notch out of it: H3 cell 825ba7fffffffff, from
+  `h3.CellToBoundary`, came out 28% too small. Whether it happened
+  depended only on which vertex the ring starts at. Affects
+  `geometry.SplitAtAntimeridian` and `Series.GeomSplitAtAntimeridian`,
+  for polygons and multipolygons; rings that cross on other edges were
+  already right.
+
 ## [v0.5.9]
 
 ### Added

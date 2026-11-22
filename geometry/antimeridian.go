@@ -301,6 +301,13 @@ func splitRingIntoArcs(ring []Point, crs CRS) (eastArcs, westArcs [][]Point) {
 			aug = append(aug, augVertex{P: Point{X: bLon, Y: lat, CRSValue: crs}, Side: bSideCls})
 		}
 	}
+	// The closing vertex (the first one again) ends the last arc. Without
+	// it, a crossing on the closing edge would leave its b-side vertex
+	// alone in an arc too short to keep, losing a point on ±180°; with
+	// it, the last arc ends where the first began, so the merge below
+	// joins them.
+	last := ring[len(ring)-1]
+	aug = append(aug, augVertex{P: last, Side: classify(last.X)})
 	// Walk aug, grouping consecutive same-side vertices into arcs.
 	// Every antimeridian vertex sits at the boundary between arcs.
 	var current []Point
