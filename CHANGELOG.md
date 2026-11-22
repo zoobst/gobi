@@ -9,15 +9,37 @@ introduce breaking changes; check this file when upgrading.
 
 ### Fixed
 
-- **Polygons split at the antimeridian no longer lose a corner** when
-  the ring's closing edge (last vertex back to the first) is one that
-  crosses ±180°. That crossing's point on the meridian was dropped from
-  one half, cutting a notch out of it: H3 cell 825ba7fffffffff, from
-  `h3.CellToBoundary`, came out 28% too small. Whether it happened
-  depended only on which vertex the ring starts at. Affects
-  `geometry.SplitAtAntimeridian` and `Series.GeomSplitAtAntimeridian`,
-  for polygons and multipolygons; rings that cross on other edges were
-  already right.
+Splitting at the antimeridian (`geometry.SplitAtAntimeridian`,
+`Series.GeomSplitAtAntimeridian`) was rewritten. It used to put each
+vertex on a side by the sign of its longitude and join a side's pieces
+in the order it met them, which went wrong in all of these cases:
+
+- **A crossing on a ring's closing edge** (last vertex back to the
+  first) lost its point on the meridian, cutting a notch out of one
+  part: H3 cell 825ba7fffffffff, from `h3.CellToBoundary`, came out 28%
+  too small. Whether it happened depended only on which vertex the ring
+  starts at.
+- **Polygons that also span the prime meridian** (wider than 180°) were
+  broken at 0° too, and came out with area cut off or added.
+- **A vertex exactly on ±180°** whose neighbours are on the other side
+  counted as two crossings and added a zero-area sliver part.
+- **Holes that cross the antimeridian were dropped**, overstating the
+  area (the docs said they were kept). They now become notches in the
+  parts they cut.
+- **Polygons around a pole** (they cross once, like H3's polar cells)
+  came out as garbage. They're now closed through that pole, the one on
+  the side of their average latitude.
+- **Z was lost at the cut**: the new vertices had Z 0 and no Z flag, in
+  3D lines and polygons. Z is now interpolated there.
+- **Rings closed in X/Y but not in Z or CRS** got a repeated vertex.
+
+How it works now: each ring or line is unwrapped (longitudes made
+continuous, each moved by a multiple of 360°) and cut where it crosses
+180° + 360°k; each side's pieces are joined into rings by walking along
+the meridian with the inside on the left (rings are oriented first:
+exterior counter-clockwise, holes clockwise). A ring that winds around
+the globe more than once, or a hole around a pole, is an error wrapping
+`ErrAntimeridianCrossing`, where before the result was wrong.
 
 ## [v0.5.9]
 

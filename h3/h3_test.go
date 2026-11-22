@@ -558,3 +558,92 @@ func TestGeomToCell_UnreadableCRS(t *testing.T) {
 		}
 	}
 }
+
+// TestCellBoundary_SplitAtAntimeridian splits every resolution 0 and 1
+// cell whose outline crosses ±180°, polar cells included (they go
+// around the pole, crossing once), as the CellToBoundary docs suggest.
+// The parts mustn't cross, and their area must be the cell's with its
+// longitudes unwrapped (and, around a pole, closed through it).
+func TestCellBoundary_SplitAtAntimeridian(t *testing.T) {
+	res0, err := uh3.Res0Cells()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cells := slices.Clone(res0)
+	for _, c := range res0 {
+		kids, err := c.Children(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cells = append(cells, kids...)
+	}
+	split, polar := 0, 0
+	for _, c := range cells {
+		b, err := c.Boundary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ring := make([]geometry.Point, 0, len(b)+1)
+		for _, ll := range b {
+			ring = append(ring, geometry.Point{X: ll.Lng, Y: ll.Lat, CRSValue: geometry.WGS84})
+		}
+		ring = append(ring, ring[0])
+		poly := geometry.SimplePolygon(ring, geometry.WGS84)
+		if !geometry.CrossesAntimeridian(poly) {
+			continue
+		}
+		got, err := geometry.SplitAtAntimeridian(poly)
+		if err != nil {
+			t.Fatalf("cell %s: %v", c, err)
+		}
+		var area float64
+		for _, p := range got.(geometry.MultiPolygon).Polygons {
+			if geometry.CrossesAntimeridian(p) {
+				t.Errorf("cell %s: a part still crosses", c)
+			}
+			area += math.Abs(shoelace(p.Rings[0]))
+		}
+		want, aroundPole := unwrappedCellArea(ring)
+		if math.Abs(area-want) > 1e-9*want {
+			t.Errorf("cell %s: parts' area %v, want %v", c, area, want)
+		}
+		split++
+		if aroundPole {
+			polar++
+		}
+	}
+	// Each pole is in one cell at each resolution.
+	if split == 0 || polar != 4 {
+		t.Errorf("split %d cells, %d of them polar; want some, and the 4 around a pole", split, polar)
+	}
+}
+
+func shoelace(r []geometry.Point) float64 {
+	var a float64
+	for i := 0; i+1 < len(r); i++ {
+		a += r[i].X*r[i+1].Y - r[i+1].X*r[i].Y
+	}
+	return a / 2
+}
+
+// unwrappedCellArea is the area of ring with continuous longitudes,
+// closed through the pole when it goes around one.
+func unwrappedCellArea(ring []geometry.Point) (area float64, aroundPole bool) {
+	u := []geometry.Point{ring[0]}
+	for _, p := range ring[1:] {
+		x := p.X
+		for x-u[len(u)-1].X > 180 {
+			x -= 360
+		}
+		for x-u[len(u)-1].X < -180 {
+			x += 360
+		}
+		u = append(u, geometry.Point{X: x, Y: p.Y})
+	}
+	if u[len(u)-1].X != u[0].X {
+		pole := math.Copysign(90, ring[0].Y)
+		u = append(u, geometry.Point{X: u[len(u)-1].X, Y: pole}, geometry.Point{X: u[0].X, Y: pole}, u[0])
+		aroundPole = true
+	}
+	return math.Abs(shoelace(u)), aroundPole
+}

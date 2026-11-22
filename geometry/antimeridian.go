@@ -2,7 +2,9 @@ package geometry
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"slices"
 )
 
 // ErrAntimeridianCrossing indicates that an operation received a
@@ -64,19 +66,24 @@ func AntimeridianCrossings(g Geometry) []Point {
 }
 
 // SplitAtAntimeridian returns g split into components that each lie on
-// one side of the ±180° meridian. Antimeridian-crossing edges get a
-// synthetic vertex inserted at (±180, interpolated-lat) on each side.
-// Non-crossing inputs pass through unchanged.
+// one side of the ±180° meridian. Where an edge crosses it, the edge is
+// cut at (±180, interpolated latitude), with Z interpolated too.
+// Inputs that don't cross pass through unchanged.
 //
 // Supported types: LineString → MultiLineString, MultiLineString →
-// MultiLineString, Polygon → MultiPolygon (assuming the exterior ring
-// crosses an even number of times and holes don't cross), MultiPolygon
-// → MultiPolygon. Point / MultiPoint pass through unchanged.
-// GeometryCollection recurses into components.
+// MultiLineString, Polygon → MultiPolygon, MultiPolygon → MultiPolygon.
+// Point / MultiPoint pass through unchanged. GeometryCollection recurses
+// into components.
 //
-// Returns an error only if the input CRS is projected (where the
-// operation is meaningless) — in that case the geometry is returned
-// unchanged.
+// Polygons may cross any even number of times, and so may their holes:
+// a hole that crosses becomes a notch in the parts it cuts. A polygon
+// whose exterior goes around a pole (it crosses an odd number of times,
+// like H3's polar cells) is closed through that pole: the one on the
+// side of its average latitude. Vertices exactly on ±180° and polygons
+// that also span the prime meridian are fine.
+//
+// Errors: a ring that winds around the globe more than once, or a hole
+// that goes around a pole (both wrap ErrAntimeridianCrossing).
 func SplitAtAntimeridian(g Geometry) (Geometry, error) {
 	if g == nil {
 		return nil, nil
@@ -101,7 +108,7 @@ func SplitAtAntimeridian(g Geometry) (Geometry, error) {
 		}
 		return MultiLineString{Lines: out, CRSValue: t.CRSValue, HasZ: t.HasZ}, nil
 	case Polygon:
-		return splitPolygonAtAntimeridian(t), nil
+		return splitPolygonAtAntimeridian(t)
 	case MultiPolygon:
 		out := make([]Polygon, 0, len(t.Polygons))
 		for _, p := range t.Polygons {
@@ -110,7 +117,10 @@ func SplitAtAntimeridian(g Geometry) (Geometry, error) {
 				out = append(out, p)
 				continue
 			}
-			mp := splitPolygonAtAntimeridian(p)
+			mp, err := splitPolygonAtAntimeridian(p)
+			if err != nil {
+				return nil, err
+			}
 			out = append(out, mp.Polygons...)
 		}
 		return MultiPolygon{Polygons: out, CRSValue: t.CRSValue, HasZ: t.HasZ}, nil
@@ -155,283 +165,343 @@ func antimeridianCrossingLat(a, b Point) (float64, bool) {
 	return a.Y + float64(t*(b.Y-a.Y)), true
 }
 
-// splitLineStringAtAntimeridian walks l and inserts (±180, lat) breaks
-// at every antimeridian crossing, then splits the vertex list into
-// components. The result is a MultiLineString even when the original
-// LineString has just one segment that crosses (two sub-lines).
+// Splitting works on unwrapped longitudes: along a ring or line, each
+// vertex's longitude is moved by a multiple of 360° to within 180° of
+// the previous one, so the geometry is continuous and the antimeridian
+// becomes the lines lon = 180 + 360k. Cutting at those lines, and only
+// those, means the sign of a longitude never matters: the prime
+// meridian isn't special, and a vertex exactly on ±180° is a point on
+// the cut rather than two crossings.
+
+// unwrapped returns pts with continuous longitudes (see above), starting
+// from pts[0]'s, and how many times over it went around the globe east
+// (negative: west) by its end. Each longitude is its own plus a whole
+// multiple of 360°, so a closed ring that doesn't go around ends exactly
+// where it started. An edge of exactly 180° is left as it is.
+func unwrapped(pts []Point) (out []Point, turns int) {
+	out = make([]Point, len(pts))
+	copy(out, pts)
+	for i := 1; i < len(out); i++ {
+		for {
+			x := pts[i].X + float64(360*float64(turns))
+			switch d := x - out[i-1].X; {
+			case d > 180:
+				turns--
+				continue
+			case d < -180:
+				turns++
+				continue
+			}
+			out[i].X = x
+			break
+		}
+	}
+	return out, turns
+}
+
+// lonWindow is the k for which unwrapped longitude x lies in
+// [-180 + 360k, 180 + 360k): the copy of the world x is in.
+func lonWindow(x float64) int { return int(math.Floor((x + 180) / 360)) }
+
+// onCut reports whether unwrapped longitude x is on the antimeridian.
+func onCut(x float64) bool { return math.Mod(math.Abs(x-180), 360) == 0 }
+
+// cutPoint is where the unwrapped edge a → b meets lon = cut, with Y
+// and Z interpolated.
+func cutPoint(a, b Point, cut float64) Point {
+	t := (cut - a.X) / (b.X - a.X)
+	p := a
+	p.X = cut
+	p.Y = a.Y + float64(t*(b.Y-a.Y))
+	if a.HasZ || b.HasZ {
+		p.Z = a.Z + float64(t*(b.Z-a.Z))
+	}
+	return p
+}
+
+// inWindow returns p moved into the real-world longitudes of window k.
+func inWindow(p Point, k int) Point {
+	p.X -= float64(360 * float64(k))
+	return p
+}
+
+// appendDistinct appends p unless it repeats the last point (in X and
+// Y): cutting at a vertex already on the meridian would otherwise make
+// a zero-length edge.
+func appendDistinct(pts []Point, p Point) []Point {
+	if n := len(pts); n > 0 && pts[n-1].X == p.X && pts[n-1].Y == p.Y {
+		return pts
+	}
+	return append(pts, p)
+}
+
+// cutPath walks the unwrapped path u from window k, cutting it where it
+// crosses the antimeridian. It returns the pieces in order, each in
+// real-world longitudes (a cut is at +180 on the west piece of the edge
+// and -180 on the east one), and the window it ends in.
+func cutPath(u []Point, k int) (pieces [][]Point, end int) {
+	cur := []Point{inWindow(u[0], k)}
+	for i := 1; i < len(u); i++ {
+		a, b := u[i-1], u[i]
+		for {
+			lo, hi := -180+float64(360*float64(k)), 180+float64(360*float64(k))
+			var cut float64
+			next := k
+			switch {
+			case b.X > hi:
+				cut, next = hi, k+1
+			case b.X < lo:
+				cut, next = lo, k-1
+			}
+			if next == k {
+				break
+			}
+			p := cutPoint(a, b, cut)
+			cur = appendDistinct(cur, inWindow(p, k))
+			pieces = append(pieces, cur)
+			k = next
+			cur = []Point{inWindow(p, k)}
+		}
+		cur = appendDistinct(cur, inWindow(b, k))
+	}
+	return append(pieces, cur), k
+}
+
+// splitLineStringAtAntimeridian cuts l where it crosses the
+// antimeridian, into a MultiLineString of pieces that each lie on one
+// side. A vertex on ±180° stays with the piece it belongs to.
 func splitLineStringAtAntimeridian(l LineString) MultiLineString {
 	if len(l.Points) < 2 {
 		return MultiLineString{Lines: []LineString{l}, CRSValue: l.CRSValue, HasZ: l.HasZ}
 	}
-	crs := l.CRSValue
+	u, _ := unwrapped(l.Points)
+	// A line starting on the meridian starts on the side it heads to.
+	k := lonWindow(u[0].X)
+	if i := slices.IndexFunc(u, func(p Point) bool { return !onCut(p.X) }); i >= 0 {
+		k = lonWindow(u[i].X)
+	}
+	pieces, _ := cutPath(u, k)
 	var lines []LineString
-	current := []Point{l.Points[0]}
-	for i := range len(l.Points) - 1 {
-		a, b := l.Points[i], l.Points[i+1]
-		lat, ok := antimeridianCrossingLat(a, b)
-		if !ok {
-			current = append(current, b)
-			continue
+	for _, pts := range pieces {
+		if len(pts) >= 2 {
+			lines = append(lines, LineString{Points: pts, CRSValue: l.CRSValue, HasZ: l.HasZ})
 		}
-		// Emit up to (±180, lat) on a's side, then start a new line at
-		// the opposite side.
-		aSide := 180.0
-		bSide := -180.0
-		if a.X < 0 {
-			aSide = -180.0
-			bSide = 180.0
-		}
-		current = append(current, Point{X: aSide, Y: lat, CRSValue: crs})
-		if len(current) >= 2 {
-			lines = append(lines, LineString{Points: current, CRSValue: crs, HasZ: l.HasZ})
-		}
-		current = []Point{{X: bSide, Y: lat, CRSValue: crs}, b}
 	}
-	if len(current) >= 2 {
-		lines = append(lines, LineString{Points: current, CRSValue: crs, HasZ: l.HasZ})
-	}
-	return MultiLineString{Lines: lines, CRSValue: crs, HasZ: l.HasZ}
+	return MultiLineString{Lines: lines, CRSValue: l.CRSValue, HasZ: l.HasZ}
 }
 
-// splitPolygonAtAntimeridian splits a polygon whose exterior ring
-// crosses the antimeridian an even number of times into a
-// MultiPolygon with one component on each side of ±180°. Holes are
-// currently required not to cross; a hole that crosses is left
-// attached to whichever half its centroid falls into.
+// splitPolygonAtAntimeridian splits p into a MultiPolygon whose parts
+// each lie on one side of ±180°.
 //
-// Algorithm:
-//  1. Walk the exterior ring, inserting antimeridian vertices at each
-//     crossing. Each crossing appends two synthetic vertices: one at
-//     (aSide, lat) closing the ring on a's side, and one at (bSide, lat)
-//     opening the next arc on b's side.
-//  2. Split the augmented ring into arcs at each antimeridian vertex.
-//     Each arc is entirely on one side.
-//  3. Group arcs by side and stitch each side's arcs into closed
-//     ring(s) by walking along the ±180° meridian between arc endpoints.
+//  1. Each ring is unwrapped (see above) and oriented: exterior
+//     counter-clockwise, holes clockwise, so the inside is always on
+//     the left. An exterior whose unwrapped longitudes end 360° from
+//     where they began goes around a pole (a polar cap, such as H3's
+//     polar cells): it's closed through that pole, the one on the side
+//     of its average latitude, first.
+//  2. Rings are cut where they cross the antimeridian. A ring that
+//     doesn't cross stays whole (moved to real-world longitudes).
+//  3. The pieces on each side of the meridian are joined into rings by
+//     walking along it from a piece's end to the next piece's start,
+//     keeping the inside on the left. Holes that cross become notches
+//     in those rings; the others go in the ring that contains them.
 //
-// For the common two-crossing case (a rectangular polygon straddling
-// ±180°) the output is a MultiPolygon of two rectangles, one per side.
-func splitPolygonAtAntimeridian(p Polygon) MultiPolygon {
+// It fails for a ring that winds around the globe more than once, or a
+// hole that goes around a pole.
+func splitPolygonAtAntimeridian(p Polygon) (MultiPolygon, error) {
+	out := MultiPolygon{CRSValue: p.CRSValue, HasZ: p.HasZ}
 	if len(p.Rings) == 0 {
-		return MultiPolygon{CRSValue: p.CRSValue, HasZ: p.HasZ}
+		return out, nil
 	}
-	crs := p.CRSValue
-	ext := closedRing(p.Rings[0])
-	eastArcs, westArcs := splitRingIntoArcs(ext, crs)
-	if len(eastArcs) == 0 && len(westArcs) == 0 {
-		// Non-crossing (shouldn't happen since caller checked
-		// CrossesAntimeridian) — return original polygon.
-		return MultiPolygon{Polygons: []Polygon{p}, CRSValue: crs, HasZ: p.HasZ}
-	}
-	eastRings := stitchArcs(eastArcs, +180, crs)
-	westRings := stitchArcs(westArcs, -180, crs)
-
-	// Attach holes to whichever side their centroid falls on. Holes that
-	// themselves cross the antimeridian are silently dropped for now —
-	// splitting those correctly needs another recursion pass and is a
-	// documented follow-up.
-	var eastHoles, westHoles [][]Point
-	for _, h := range p.Rings[1:] {
-		if CrossesAntimeridian(LineString{Points: h, CRSValue: crs}) {
-			continue
+	var cutPieces [][]Point // pieces from every ring that crossed
+	var whole [][]Point     // exteriors that didn't
+	var holes [][]Point     // holes that didn't
+	for i, ring := range p.Rings {
+		pieces, closed, err := cutRing(ring, i == 0)
+		if err != nil {
+			return out, err
 		}
-		hc := ringCentroid(h)
-		if hc.X >= 0 {
-			eastHoles = append(eastHoles, h)
+		switch {
+		case closed == nil:
+			cutPieces = append(cutPieces, pieces...)
+		case i == 0:
+			whole = append(whole, closed)
+		default:
+			holes = append(holes, closed)
+		}
+	}
+	// Join each side's pieces: a piece's ends are both at +180 (it lies
+	// west of the meridian) or both at -180 (east of it).
+	var west, east [][]Point
+	for _, pc := range cutPieces {
+		if pc[0].X > 0 {
+			west = append(west, pc)
 		} else {
-			westHoles = append(westHoles, h)
+			east = append(east, pc)
 		}
 	}
+	exteriors := append(whole, joinAlongMeridian(west, true)...)
+	exteriors = append(exteriors, joinAlongMeridian(east, false)...)
 
-	var polys []Polygon
-	for _, r := range eastRings {
-		poly := Polygon{Rings: [][]Point{r}, CRSValue: crs, HasZ: p.HasZ}
-		poly.Rings = append(poly.Rings, eastHoles...)
-		polys = append(polys, poly)
+	polys := make([]Polygon, 0, len(exteriors))
+	for _, r := range exteriors {
+		polys = append(polys, Polygon{Rings: [][]Point{r}, CRSValue: p.CRSValue, HasZ: p.HasZ})
 	}
-	for _, r := range westRings {
-		poly := Polygon{Rings: [][]Point{r}, CRSValue: crs, HasZ: p.HasZ}
-		poly.Rings = append(poly.Rings, westHoles...)
-		polys = append(polys, poly)
+	for _, h := range holes {
+		in := slices.IndexFunc(polys, func(p Polygon) bool { return pointInRing(holeProbe(h), p.Rings[0]) })
+		if in < 0 && len(polys) > 0 {
+			in = 0 // in none of them (an invalid input): keep it, not lose it
+		}
+		if in >= 0 {
+			polys[in].Rings = append(polys[in].Rings, h)
+		}
 	}
-	return MultiPolygon{Polygons: polys, CRSValue: crs, HasZ: p.HasZ}
+	out.Polygons = polys
+	return out, nil
 }
 
-// splitRingIntoArcs walks a closed ring and returns the arcs on each
-// side of the antimeridian, in the order encountered. Each arc begins
-// and ends at ±180° (or the ring's original start vertex).
-func splitRingIntoArcs(ring []Point, crs CRS) (eastArcs, westArcs [][]Point) {
-	if len(ring) < 4 {
-		return nil, nil
-	}
-	// Augmented list of vertices with antimeridian crossings inserted.
-	// Each crossing produces two vertices — one at each side — placed
-	// consecutively so the walk can detect a "switch of side".
-	type augVertex struct {
-		P    Point
-		Side int8 // +1 east (lon > 0 or lon == 180), -1 west, 0 unknown
-	}
-	classify := func(lon float64) int8 {
-		if lon > 0 {
-			return +1
+// holeProbe is a point of hole h for finding the ring it's in: a
+// vertex off the meridian, which no exterior's edge passes through.
+func holeProbe(h []Point) Point {
+	for _, v := range h {
+		if math.Abs(v.X) != 180 {
+			return v
 		}
-		if lon < 0 {
-			return -1
-		}
-		// lon == 0: treat as east (arbitrary but consistent).
-		return +1
 	}
-	var aug []augVertex
-	for i := range len(ring) - 1 {
-		a := ring[i]
-		b := ring[i+1]
-		aug = append(aug, augVertex{P: a, Side: classify(a.X)})
-		if lat, ok := antimeridianCrossingLat(a, b); ok {
-			aSide := int8(+1)
-			aLon := 180.0
-			bLon := -180.0
-			if a.X < 0 {
-				aSide = -1
-				aLon = -180.0
-				bLon = 180.0
+	return h[0]
+}
+
+// cutRing unwraps, orients and cuts one ring (see
+// splitPolygonAtAntimeridian). A ring that crosses comes back as pieces
+// from the meridian to the meridian; one that doesn't comes back
+// closed, in real-world longitudes.
+func cutRing(ring []Point, exterior bool) (pieces [][]Point, closed []Point, err error) {
+	r := closedRing(ring)
+	if len(r) < 4 {
+		return nil, nil, nil
+	}
+	// Start at a vertex off the meridian, so the ring starts inside a
+	// window, and the first and last pieces can be joined there.
+	r = r[:len(r)-1]
+	start := slices.IndexFunc(r, func(v Point) bool { return math.Abs(v.X) != 180 })
+	if start < 0 {
+		return nil, nil, nil // every vertex on the meridian: no area
+	}
+	r = append(append(append([]Point{}, r[start:]...), r[:start]...), r[start])
+	u, turns := unwrapped(r)
+
+	if turns != 0 {
+		if !exterior || (turns != 1 && turns != -1) {
+			return nil, nil, fmt.Errorf("%w: a ring winds around a pole or the globe, and can't be split", ErrAntimeridianCrossing)
+		}
+		if u, err = closeThroughPole(u); err != nil {
+			return nil, nil, err
+		}
+	}
+	if ccw := ringSignedArea(u) > 0; ccw != exterior {
+		slices.Reverse(u)
+	}
+	pieces, _ = cutPath(u, lonWindow(u[0].X))
+	if len(pieces) == 1 {
+		return nil, closedCutRing(pieces[0]), nil
+	}
+	// The ring starts and ends inside the same window: the last piece
+	// continues into the first.
+	last := pieces[len(pieces)-1]
+	pieces[0] = append(last, pieces[0][1:]...)
+	return pieces[:len(pieces)-1], nil, nil
+}
+
+// closeThroughPole closes an unwrapped ring that goes once around a
+// pole: from its end up (or down) to the pole, along the pole back to
+// its start's longitude, and down to its start. The pole is the one on
+// the side of the ring's average latitude.
+func closeThroughPole(u []Point) ([]Point, error) {
+	var sum float64
+	for _, v := range u[:len(u)-1] {
+		sum += v.Y
+	}
+	pole := 90.0
+	switch {
+	case sum < 0:
+		pole = -90
+	case sum == 0:
+		return nil, fmt.Errorf("%w: a ring goes around a pole but its average latitude is 0°, so which pole is unclear", ErrAntimeridianCrossing)
+	}
+	first, last := u[0], u[len(u)-1]
+	// Along the pole in steps of at most 90°, so no edge of the result
+	// spans more than 180° of longitude (which would read as a crossing).
+	steps := int(math.Ceil(math.Abs(last.X-first.X) / 90))
+	for i := 0; i <= steps; i++ {
+		v := last
+		v.X += (first.X - last.X) * float64(i) / float64(steps)
+		v.Y = pole
+		u = append(u, v)
+	}
+	return append(u, first), nil
+}
+
+// joinAlongMeridian joins pieces whose ends all lie on one meridian
+// (+180 when westOfIt, with the inside to the west; -180 otherwise) into
+// closed rings, going from a piece's end along the meridian to the
+// nearest piece start ahead: north on +180 and south on -180, which
+// keeps the inside on the left.
+func joinAlongMeridian(pieces [][]Point, westOfIt bool) [][]Point {
+	used := make([]bool, len(pieces))
+	var rings [][]Point
+	for i := range pieces {
+		if used[i] {
+			continue
+		}
+		used[i] = true
+		ring := append([]Point{}, pieces[i]...)
+		for range pieces {
+			end := ring[len(ring)-1].Y
+			next := -1
+			for j, pc := range pieces {
+				if used[j] && j != i {
+					continue
+				}
+				y := pc[0].Y
+				ahead := (westOfIt && y >= end) || (!westOfIt && y <= end)
+				if !ahead {
+					continue
+				}
+				if next < 0 || (westOfIt && y < pieces[next][0].Y) || (!westOfIt && y > pieces[next][0].Y) {
+					next = j
+				}
 			}
-			aug = append(aug, augVertex{P: Point{X: aLon, Y: lat, CRSValue: crs}, Side: aSide})
-			// The b-side vertex starts a new arc; it belongs to b's side.
-			bSideCls := classify(b.X)
-			aug = append(aug, augVertex{P: Point{X: bLon, Y: lat, CRSValue: crs}, Side: bSideCls})
+			if next < 0 || next == i {
+				break
+			}
+			used[next] = true
+			for _, v := range pieces[next] {
+				ring = appendDistinct(ring, v)
+			}
+		}
+		if r := closedCutRing(ring); r != nil {
+			rings = append(rings, r)
 		}
 	}
-	// The closing vertex (the first one again) ends the last arc. Without
-	// it, a crossing on the closing edge would leave its b-side vertex
-	// alone in an arc too short to keep, losing a point on ±180°; with
-	// it, the last arc ends where the first began, so the merge below
-	// joins them.
-	last := ring[len(ring)-1]
-	aug = append(aug, augVertex{P: last, Side: classify(last.X)})
-	// Walk aug, grouping consecutive same-side vertices into arcs.
-	// Every antimeridian vertex sits at the boundary between arcs.
-	var current []Point
-	var currentSide int8
-	flush := func() {
-		if len(current) < 2 {
-			current = nil
-			return
-		}
-		if currentSide > 0 {
-			eastArcs = append(eastArcs, current)
-		} else {
-			westArcs = append(westArcs, current)
-		}
-		current = nil
-	}
-	for _, v := range aug {
-		if len(current) == 0 {
-			currentSide = v.Side
-			current = append(current, v.P)
-			continue
-		}
-		if v.Side != currentSide {
-			// End current arc at previous ±180° vertex, start next at
-			// this one.
-			flush()
-			currentSide = v.Side
-			current = append(current, v.P)
-			continue
-		}
-		current = append(current, v.P)
-	}
-	flush()
-	// The ring is closed, so the first and last aug vertices are the
-	// same original point; merge the trailing arc with the leading arc
-	// if they're on the same side.
-	if len(eastArcs) > 1 && eastArcs[0][0] == eastArcs[len(eastArcs)-1][len(eastArcs[len(eastArcs)-1])-1] {
-		// Prepend the leading arc's contents to the trailing arc.
-		leading := eastArcs[0]
-		trailing := eastArcs[len(eastArcs)-1]
-		merged := append(trailing[:len(trailing)-1], leading...)
-		eastArcs = append([][]Point{merged}, eastArcs[1:len(eastArcs)-1]...)
-	}
-	if len(westArcs) > 1 && westArcs[0][0] == westArcs[len(westArcs)-1][len(westArcs[len(westArcs)-1])-1] {
-		leading := westArcs[0]
-		trailing := westArcs[len(westArcs)-1]
-		merged := append(trailing[:len(trailing)-1], leading...)
-		westArcs = append([][]Point{merged}, westArcs[1:len(westArcs)-1]...)
-	}
-	return eastArcs, westArcs
+	return rings
 }
 
-// stitchArcs closes each arc into a ring by walking along the
-// meridianX side of the antimeridian. Each arc begins and ends at
-// meridianX; a simple valid ring is [arc0..., arc1..., ..., arc0[0]]
-// walking the antimeridian between arcs.
-//
-// For the two-arc case (a ring that crossed the antimeridian exactly
-// twice), the two arcs meet at the two crossing latitudes, and
-// stitching produces one closed ring per side. For higher-order
-// crossings, each side may produce multiple disjoint rings; we
-// approximate by concatenating all arcs on that side into a single
-// ring (correct if crossings interleave in latitude, which is the
-// common case).
-func stitchArcs(arcs [][]Point, meridianX float64, crs CRS) [][]Point {
-	if len(arcs) == 0 {
+// closedCutRing returns pts as a closed ring without repeated points,
+// or nil when what's left has no area (a sliver along the meridian).
+func closedCutRing(pts []Point) []Point {
+	var r []Point
+	for _, v := range pts {
+		r = appendDistinct(r, v)
+	}
+	if len(r) > 1 && r[0].X == r[len(r)-1].X && r[0].Y == r[len(r)-1].Y {
+		r = r[:len(r)-1]
+	}
+	if len(r) < 3 {
 		return nil
 	}
-	// Simple case: one arc. It's already closed (started and ended at
-	// meridianX) — just return.
-	if len(arcs) == 1 {
-		r := append([]Point(nil), arcs[0]...)
-		if r[0] != r[len(r)-1] {
-			r = append(r, r[0])
-		}
-		return [][]Point{r}
+	r = append(r, r[0])
+	if ringSignedArea(r) == 0 {
+		return nil
 	}
-	// Multi-arc case: concatenate all arcs, in the order encountered,
-	// closing back to the first arc's start. Between arcs, we walk
-	// along the antimeridian by inserting a direct segment (the
-	// stitching itself is a straight line at lon = meridianX).
-	var ring []Point
-	for i, arc := range arcs {
-		if i == 0 {
-			ring = append(ring, arc...)
-			continue
-		}
-		// Connect the last point of the previous arc to the first
-		// point of this arc via a direct segment along ±180°. Both
-		// endpoints have lon == meridianX by construction, so this
-		// segment doesn't cross the antimeridian.
-		ring = append(ring, arc...)
-	}
-	// Close.
-	if ring[0] != ring[len(ring)-1] {
-		ring = append(ring, ring[0])
-	}
-	_ = crs
-	return [][]Point{ring}
-}
-
-// ringCentroid returns the shoelace centroid of a ring. Uses planar
-// interpretation; used only to assign non-crossing holes to a side.
-func ringCentroid(ring []Point) Point {
-	if len(ring) < 3 {
-		if len(ring) == 0 {
-			return Point{}
-		}
-		return ring[0]
-	}
-	closed := closedRing(ring)
-	// Relative to the first vertex, as in Polygon.Centroid.
-	fx, fy := closed[0].X, closed[0].Y
-	var cx, cy, areaTwo float64
-	for i := range len(closed) - 1 {
-		x0, y0 := closed[i].X-fx, closed[i].Y-fy
-		x1, y1 := closed[i+1].X-fx, closed[i+1].Y-fy
-		cross := diffOfProducts(x0, y1, x1, y0)
-		areaTwo += cross
-		cx += float64((x0 + x1) * cross)
-		cy += float64((y0 + y1) * cross)
-	}
-	if areaTwo == 0 {
-		return closed[0]
-	}
-	return Point{X: fx + cx/(3*areaTwo), Y: fy + cy/(3*areaTwo)}
+	return r
 }
