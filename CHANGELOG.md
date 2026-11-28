@@ -21,6 +21,16 @@ introduce breaking changes; check this file when upgrading.
   registered as 2D. It now declares `z` as 1 (mandatory) when every
   geometry has Z, 2 (optional) when some do, and 0 when none do. `m`
   stays 0, since gobi doesn't write M values.
+- **`gpkgio` wrote empty geometries as non-empty**, with a nonsense
+  envelope (min 1, max −1 on both axes), e.g. a Polygon with no rings.
+  Readers that trust the blob's envelope saw an inverted box. Empty
+  geometries now carry the empty flag and no envelope (GeoPackage spec
+  §2.1.3.1.1). The layer extent and R-tree already left them out.
+- **`gpkgio` could declare a geometry collection 2D (`z = 0`) while its
+  members held Z values**, which GDAL or QGIS may then drop:
+  `geometry.NewGeometryCollection` writes a 2D collection header around
+  whatever its members are. The writer now reads a collection's members
+  to declare `z`.
 
 ## [v0.5.12]
 

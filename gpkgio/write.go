@@ -791,9 +791,13 @@ func sqliteAffinity(dt arrow.DataType, isGeom bool) string {
 
 // encodeGPKGGeometry wraps wkb in an OGC GeoPackage Binary header
 // with the standard XY envelope (flags = 0x01 << 1 = 0x02, plus
-// bit 0 = 1 for little-endian). Appends into dst so callers can
-// reuse a scratch buffer across rows. Returns the appended slice
-// plus the parsed bounds so the layer's extent can accumulate.
+// bit 0 = 1 for little-endian). An empty geometry (no coordinates,
+// e.g. a Polygon with no rings) gets the empty flag (bit 4) and no
+// envelope instead, as spec §2.1.3.1.1 says: its bounds are the
+// inverted EmptyBounds sentinel, not a box. Appends into dst so
+// callers can reuse a scratch buffer across rows. Returns the
+// appended slice plus the parsed bounds so the layer's extent can
+// accumulate (Union and the R-tree skip empty bounds).
 //
 // Layout (spec §2.1.3.1):
 //
@@ -813,12 +817,20 @@ func encodeGPKGGeometry(dst, wkb []byte, srsID int32) ([]byte, geometry.Bounds, 
 	dst = dst[:0]
 	dst = append(dst, 'G', 'P')
 	dst = append(dst, 0) // version
-	// Flags: LE = 1, envelope = 1 (XY = 32 bytes).
-	// Bits: 7..6 = 00 reserved, 5 = 0 standard, 4 = 0 non-empty, 3..1 = 001 XY, 0 = 1 LE.
-	dst = append(dst, 0b0000_0011)
+	empty := b.Empty()
+	// Bits: 7..6 = 00 reserved, 5 = 0 standard, 4 = empty,
+	// 3..1 = envelope (001 XY, 000 none), 0 = 1 LE.
+	if empty {
+		dst = append(dst, 0b0001_0001)
+	} else {
+		dst = append(dst, 0b0000_0011)
+	}
 	var srs [4]byte
 	binary.LittleEndian.PutUint32(srs[:], uint32(srsID))
 	dst = append(dst, srs[:]...)
+	if empty {
+		return append(dst, wkb...), b, nil
+	}
 
 	var env [32]byte
 	binary.LittleEndian.PutUint64(env[0:8], f64bits(b.MinX))
@@ -1057,7 +1069,10 @@ func layerExists(db *sql.DB, layer string) error {
 //     do, 2 (optional) when some do or the headers can't tell.
 //
 // Only the 5-byte headers are read, so this is cheap even for large
-// frames.
+// frames, except for geometry collections: their members are parsed,
+// because a collection's header needn't match them
+// (GeometryCollection.AppendWKB writes the collection's own HasZ and
+// each member's own dimension).
 func geomTypeForColumn(df *gobi.Frame, geomIdx int) (typeName string, z int) {
 	if geomIdx < 0 {
 		return "GEOMETRY", 0
@@ -1080,7 +1095,8 @@ func geomTypeForColumn(df *gobi.Frame, geomIdx int) (typeName string, z int) {
 			if ba.IsNull(i) {
 				continue
 			}
-			typ, hasZ, err := geometry.WKBTypeCode(ba.Value(i))
+			wkb := ba.Value(i)
+			typ, hasZ, err := geometry.WKBTypeCode(wkb)
 			if err != nil {
 				return "GEOMETRY", 2
 			}
@@ -1089,9 +1105,16 @@ func geomTypeForColumn(df *gobi.Frame, geomIdx int) (typeName string, z int) {
 			} else if typ != code {
 				mixed = true
 			}
-			if hasZ {
+			z3, z2 := hasZ, !hasZ
+			if typ == 7 {
+				if z3, z2, err = collectionDims(wkb); err != nil {
+					return "GEOMETRY", 2
+				}
+			}
+			if z3 {
 				withZ++
-			} else {
+			}
+			if z2 {
 				withoutZ++
 			}
 		}
@@ -1126,6 +1149,29 @@ func geometryEPSGFromField(f arrow.Field) int32 {
 		return 0
 	}
 	return int32(n)
+}
+
+// collectionDims reports whether a geometry collection's members
+// include 3D and 2D geometries. A collection with no members goes by
+// its own header. (gobi's WKB reader doesn't support nested
+// collections, so members are never collections themselves.)
+func collectionDims(wkb []byte) (has3D, has2D bool, err error) {
+	g, err := geometry.ParseWKB(wkb)
+	if err != nil {
+		return false, false, err
+	}
+	c, ok := g.(geometry.GeometryCollection)
+	if !ok || len(c.Geometries) == 0 {
+		return g.Is3D(), !g.Is3D(), nil
+	}
+	for _, m := range c.Geometries {
+		if m.Is3D() {
+			has3D = true
+		} else {
+			has2D = true
+		}
+	}
+	return has3D, has2D, nil
 }
 
 // wkbTypeName maps a WKB type code (1–7) to the GeoPackage

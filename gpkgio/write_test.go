@@ -1,6 +1,7 @@
 package gpkgio_test
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -770,6 +771,9 @@ func TestWrite_DeclaresGeometryTypeAndZ(t *testing.T) {
 		{"all null", []geometry.Geometry{nil, nil}, "GEOMETRY", 0},
 		{"all 3D", []geometry.Geometry{ptZ, ptZ}, "POINT", 1},
 		{"some 3D", []geometry.Geometry{pt, ptZ}, "POINT", 2},
+		// The 2D constructor over 3D members: its own header says 2D.
+		{"collection of 3D members", []geometry.Geometry{geometry.NewGeometryCollection([]geometry.Geometry{ptZ, ptZ}, geometry.CRS{})}, "GEOMETRYCOLLECTION", 1},
+		{"collection of 2D and 3D members", []geometry.Geometry{geometry.NewGeometryCollection([]geometry.Geometry{pt, ptZ}, geometry.CRS{})}, "GEOMETRYCOLLECTION", 2},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -811,5 +815,76 @@ func TestWrite_DeclaresGeometryTypeAndZ(t *testing.T) {
 				t.Errorf("declared %s z=%d m=%d, want %s z=%d m=0", typ, z, m, c.want, c.z)
 			}
 		})
+	}
+}
+
+// TestWrite_EmptyGeometry checks an empty geometry's blob: the empty
+// flag set and no envelope (spec §2.1.3.1.1), not a non-empty header
+// around the inverted EmptyBounds box; it stays out of the layer's
+// extent and R-tree, and reads back as the same empty geometry.
+func TestWrite_EmptyGeometry(t *testing.T) {
+	empty := geometry.Polygon{}
+	pt := geometry.Point{X: 3, Y: 4}
+	b := array.NewBinaryBuilder(memory.DefaultAllocator, arrow.BinaryTypes.Binary)
+	defer b.Release()
+	b.Append(geometry.WKB(empty))
+	b.Append(geometry.WKB(pt))
+	arr := b.NewArray()
+	defer arr.Release()
+	field := gobi.GeometryField("geom", 4326)
+	chunked := arrow.NewChunked(arr.DataType(), []arrow.Array{arr})
+	defer chunked.Release()
+	f, err := gobi.NewFrame(arrow.NewSchema([]arrow.Field{field}, nil), []arrow.Column{*arrow.NewColumn(field, chunked)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Release()
+	path := filepath.Join(t.TempDir(), "t.gpkg")
+	if err := gpkgio.WriteFile(f, path, &gpkgio.WriteOptions{Layer: "l"}); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var blob []byte
+	if err := db.QueryRow(`SELECT geom FROM l ORDER BY fid LIMIT 1`).Scan(&blob); err != nil {
+		t.Fatal(err)
+	}
+	if len(blob) < 8 {
+		t.Fatalf("blob of %d bytes", len(blob))
+	}
+	if flags := blob[3]; flags&0b1_0000 == 0 || (flags>>1)&0b111 != 0 {
+		t.Errorf("flags %08b: want the empty bit set and no envelope", flags)
+	}
+	if want := geometry.WKB(empty); !bytes.Equal(blob[8:], want) {
+		t.Errorf("payload %x, want the WKB %x right after the 8-byte header", blob[8:], want)
+	}
+	var minX, maxX float64
+	var rtree int
+	if err := db.QueryRow(`SELECT min_x, max_x FROM gpkg_contents WHERE table_name = 'l'`).Scan(&minX, &maxX); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM rtree_l_geom`).Scan(&rtree); err != nil {
+		t.Fatal(err)
+	}
+	if minX != 3 || maxX != 3 || rtree != 1 {
+		t.Errorf("extent x %v..%v and %d R-tree rows: want the point's alone", minX, maxX, rtree)
+	}
+
+	back, err := gpkgio.ReadFile(path, &gpkgio.ReadOptions{Layer: "l"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer back.Release()
+	s, err := back.Column("geom")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := s.Column().Data().Chunk(0).(*array.Binary)
+	if !bytes.Equal(got.Value(0), geometry.WKB(empty)) || !bytes.Equal(got.Value(1), geometry.WKB(pt)) {
+		t.Errorf("read back %x, %x", got.Value(0), got.Value(1))
 	}
 }
