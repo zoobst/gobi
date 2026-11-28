@@ -744,3 +744,72 @@ func TestWriteMany_MatchesWriteFileSemantics(t *testing.T) {
 		}
 	}
 }
+
+// TestWrite_DeclaresGeometryTypeAndZ checks the gpkg_geometry_columns
+// row for each mix of geometries: their shared type, else GEOMETRY;
+// z 0/1/2 when none, all or some of them have Z. Nulls don't count.
+func TestWrite_DeclaresGeometryTypeAndZ(t *testing.T) {
+	pt := geometry.Point{X: 1, Y: 2}
+	ptZ := geometry.Point{X: 1, Y: 2, Z: 3, HasZ: true}
+	line := geometry.LineString{Points: []geometry.Point{{X: 0, Y: 0}, {X: 1, Y: 1}}}
+	ring := [][]geometry.Point{{{X: 0, Y: 0}, {X: 1, Y: 0}, {X: 1, Y: 1}, {X: 0, Y: 0}}}
+	poly := geometry.Polygon{Rings: ring}
+	multi := geometry.MultiPolygon{Polygons: []geometry.Polygon{poly}}
+
+	cases := []struct {
+		name  string
+		geoms []geometry.Geometry // nil entries are null rows
+		want  string
+		z     int
+	}{
+		{"points", []geometry.Geometry{pt, pt}, "POINT", 0},
+		{"points, line and polygon", []geometry.Geometry{pt, line, poly}, "GEOMETRY", 0},
+		{"polygon and multipolygon", []geometry.Geometry{poly, multi}, "GEOMETRY", 0},
+		{"multipolygons", []geometry.Geometry{multi, multi}, "MULTIPOLYGON", 0},
+		{"nulls first", []geometry.Geometry{nil, nil, line}, "LINESTRING", 0},
+		{"all null", []geometry.Geometry{nil, nil}, "GEOMETRY", 0},
+		{"all 3D", []geometry.Geometry{ptZ, ptZ}, "POINT", 1},
+		{"some 3D", []geometry.Geometry{pt, ptZ}, "POINT", 2},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			b := array.NewBinaryBuilder(memory.DefaultAllocator, arrow.BinaryTypes.Binary)
+			defer b.Release()
+			for _, g := range c.geoms {
+				if g == nil {
+					b.AppendNull()
+				} else {
+					b.Append(geometry.WKB(g))
+				}
+			}
+			arr := b.NewArray()
+			defer arr.Release()
+			field := gobi.GeometryField("geom", 4326)
+			chunked := arrow.NewChunked(arr.DataType(), []arrow.Array{arr})
+			defer chunked.Release()
+			f, err := gobi.NewFrame(arrow.NewSchema([]arrow.Field{field}, nil), []arrow.Column{*arrow.NewColumn(field, chunked)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Release()
+
+			path := filepath.Join(t.TempDir(), "t.gpkg")
+			if err := gpkgio.WriteFile(f, path, &gpkgio.WriteOptions{Layer: "l"}); err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var typ string
+			var z, m int
+			if err := db.QueryRow(`SELECT geometry_type_name, z, m FROM gpkg_geometry_columns WHERE table_name = 'l'`).Scan(&typ, &z, &m); err != nil {
+				t.Fatal(err)
+			}
+			if typ != c.want || z != c.z || m != 0 {
+				t.Errorf("declared %s z=%d m=%d, want %s z=%d m=0", typ, z, m, c.want, c.z)
+			}
+		})
+	}
+}

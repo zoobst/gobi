@@ -386,12 +386,13 @@ func writeLayerToDB(db *sql.DB, df *gobi.Frame, opts *WriteOptions) error {
 		return fmt.Errorf("gpkg: register layer: %w", err)
 	}
 	if geomOK {
-		geomTypeName, hasZ, hasM := geomTypeForColumn(df, geomIdx)
+		geomTypeName, z := geomTypeForColumn(df, geomIdx)
+		// m = 0: gobi's WKB never carries M values.
 		if _, err := db.Exec(`
 			INSERT OR REPLACE INTO gpkg_geometry_columns
 			  (table_name, column_name, geometry_type_name, srs_id, z, m)
-			VALUES (?, ?, ?, ?, ?, ?)`,
-			o.Layer, o.GeomCol, geomTypeName, o.SRID, boolToInt(hasZ), boolToInt(hasM)); err != nil {
+			VALUES (?, ?, ?, ?, ?, 0)`,
+			o.Layer, o.GeomCol, geomTypeName, o.SRID, z); err != nil {
 			return fmt.Errorf("gpkg: register geometry column: %w", err)
 		}
 	}
@@ -1044,52 +1045,71 @@ func layerExists(db *sql.DB, layer string) error {
 	return fmt.Errorf("gpkg: layer %q already exists (set WriteOptions.Replace=true to overwrite)", layer)
 }
 
-// geomTypeForColumn peeks at the first non-null WKB blob to infer
-// the geometry type name for gpkg_geometry_columns. Returns the
-// generic "GEOMETRY" (a valid GeoPackage type) if the column is
-// entirely null or contains an unrecognized geometry.
+// geomTypeForColumn reads every non-null geometry's WKB header to
+// declare the column in gpkg_geometry_columns (spec §1.1.4, table 15):
 //
-// A stricter implementation would peek at multiple rows and pick
-// MULTIPOINT / MULTILINESTRING / MULTIPOLYGON when the column is
-// mixed — but GeoPackage's "GEOMETRY" is a valid fallback that
-// keeps QGIS and GDAL happy, so the extra logic doesn't pay off
-// until users complain.
-func geomTypeForColumn(df *gobi.Frame, geomIdx int) (typeName string, hasZ bool, hasM bool) {
+//   - geometry_type_name: the type all its geometries share, or the
+//     generic "GEOMETRY" when they differ (a Polygon and a MultiPolygon
+//     differ too: the declared type constrains every value, and a
+//     Polygon isn't a MultiPolygon), when the column is entirely null,
+//     or when a header can't be read;
+//   - z: 0 (prohibited) when no geometry has Z, 1 (mandatory) when all
+//     do, 2 (optional) when some do or the headers can't tell.
+//
+// Only the 5-byte headers are read, so this is cheap even for large
+// frames.
+func geomTypeForColumn(df *gobi.Frame, geomIdx int) (typeName string, z int) {
 	if geomIdx < 0 {
-		return "GEOMETRY", false, false
+		return "GEOMETRY", 0
 	}
 	s, err := df.ColumnAt(geomIdx)
 	if err != nil {
-		return "GEOMETRY", false, false
+		return "GEOMETRY", 0
 	}
-	wkb, ok := firstNonNullBinary(s)
-	if !ok {
-		return "GEOMETRY", false, false
-	}
-	g, err := geometry.ParseWKB(wkb)
-	if err != nil {
-		return "GEOMETRY", false, false
-	}
-	return geomTypeName(g), false, false
-}
-
-// firstNonNullBinary returns the first non-null value from a
-// Binary-typed Series as raw bytes. Walks arrow chunks by hand
-// because gobi doesn't export a Series-value accessor.
-func firstNonNullBinary(s gobi.Series) ([]byte, bool) {
+	var (
+		code            uint32
+		seen, mixed     bool
+		withZ, withoutZ int
+	)
 	for _, chunk := range s.Column().Data().Chunks() {
 		ba, ok := chunk.(*array.Binary)
 		if !ok {
-			return nil, false
+			return "GEOMETRY", 2
 		}
 		for i := 0; i < ba.Len(); i++ {
 			if ba.IsNull(i) {
 				continue
 			}
-			return ba.Value(i), true
+			typ, hasZ, err := geometry.WKBTypeCode(ba.Value(i))
+			if err != nil {
+				return "GEOMETRY", 2
+			}
+			if !seen {
+				code, seen = typ, true
+			} else if typ != code {
+				mixed = true
+			}
+			if hasZ {
+				withZ++
+			} else {
+				withoutZ++
+			}
 		}
 	}
-	return nil, false
+	switch {
+	case !seen:
+		return "GEOMETRY", 0
+	case withZ == 0:
+		z = 0
+	case withoutZ == 0:
+		z = 1
+	default:
+		z = 2
+	}
+	if mixed {
+		return "GEOMETRY", z
+	}
+	return wkbTypeName(code), z
 }
 
 // geometryEPSGFromField reads the "gobi:crs_epsg" metadata entry a
@@ -1108,34 +1128,27 @@ func geometryEPSGFromField(f arrow.Field) int32 {
 	return int32(n)
 }
 
-// geomTypeName maps a gobi geometry type to the GeoPackage
+// wkbTypeName maps a WKB type code (1–7) to the GeoPackage
 // geometry_type_name enumeration (spec §2.1.4). All values are
 // uppercase per spec table 3.
-func geomTypeName(g geometry.Geometry) string {
-	switch g.(type) {
-	case geometry.Point:
+func wkbTypeName(code uint32) string {
+	switch code {
+	case 1:
 		return "POINT"
-	case geometry.LineString:
+	case 2:
 		return "LINESTRING"
-	case geometry.Polygon:
+	case 3:
 		return "POLYGON"
-	case geometry.MultiPoint:
+	case 4:
 		return "MULTIPOINT"
-	case geometry.MultiLineString:
+	case 5:
 		return "MULTILINESTRING"
-	case geometry.MultiPolygon:
+	case 6:
 		return "MULTIPOLYGON"
-	case geometry.GeometryCollection:
+	case 7:
 		return "GEOMETRYCOLLECTION"
 	}
 	return "GEOMETRY"
-}
-
-func boolToInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
 }
 
 func quoteIdent(s string) string {

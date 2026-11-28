@@ -5,6 +5,23 @@ All notable changes to gobi are documented here. Format follows
 follow [SemVer](https://semver.org). Pre-1.0 minor versions may
 introduce breaking changes; check this file when upgrading.
 
+## [Unreleased]
+
+### Fixed
+
+- **`gpkgio` declared a layer's geometry type from its first geometry
+  only.** A layer mixing points, lines and polygons was registered as
+  `POINT` (whatever its first row was), so GDAL and QGIS showed it as a
+  point layer. The writer now reads every geometry's WKB header (just 5
+  bytes each). It declares their shared type, or `GEOMETRY` when the
+  types differ. A mix of Polygon and MultiPolygon counts as different,
+  since the declared type limits what the column may hold. A column with
+  only nulls is declared `GEOMETRY`, as before.
+- **`gpkgio` always declared `z = 0`**, so a layer of 3D geometries was
+  registered as 2D. It now declares `z` as 1 (mandatory) when every
+  geometry has Z, 2 (optional) when some do, and 0 when none do. `m`
+  stays 0, since gobi doesn't write M values.
+
 ## [v0.5.12]
 
 ### Added
