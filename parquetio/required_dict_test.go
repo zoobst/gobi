@@ -3,6 +3,7 @@ package parquetio_test
 import (
 	"bytes"
 	"errors"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -293,5 +294,56 @@ func TestDictionaryColumns_NestedAndCovering(t *testing.T) {
 	}
 	if _, d := leafInfo(t, buf.Bytes()); d["geometry_bbox_xmin"] || !d["geometry_bbox_ymin"] {
 		t.Errorf("covering: %v", d)
+	}
+}
+
+// TestDictionaryColumns_AutomaticCheck — gobi's default for unlisted
+// columns is the automatic check, with or without compression: an
+// all-distinct column drops its dictionary. Listing a column true
+// keeps the dictionary, which is what a mid-cardinality column in
+// random order needs (the check sees only its first batch).
+func TestDictionaryColumns_AutomaticCheck(t *testing.T) {
+	const n = 200_000
+	r := rand.New(rand.NewPCG(7, 9))
+	distinct := make([]int64, n)
+	pooled := make([]int64, n)
+	for i := range n {
+		distinct[i] = r.Int64()
+		pooled[i] = r.Int64N(n/10) * 1_000_003
+	}
+	series := []gobi.Series{gobi.NewInt64Series("distinct", distinct, nil), gobi.NewInt64Series("pooled", pooled, nil)}
+	f, err := gobi.NewFrameFromSeries(series...)
+	for _, s := range series {
+		s.Column().Release()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Release()
+
+	for _, codec := range []parquetio.Codec{parquetio.CodecZstd, parquetio.CodecSnappy, parquetio.CodecUncompressed} {
+		write := func(cols map[string]bool) (map[string]bool, int) {
+			var buf bytes.Buffer
+			if err := parquetio.Write(f, &buf, &parquetio.WriteOptions{Codec: codec, DictionaryColumns: cols}); err != nil {
+				t.Fatal(err)
+			}
+			_, dict := leafInfo(t, buf.Bytes())
+			return dict, buf.Len()
+		}
+		auto, autoSize := write(nil)
+		if auto["distinct"] {
+			t.Errorf("%s: all-distinct column kept its dictionary by default", codec)
+		}
+		kept, keptSize := write(map[string]bool{"distinct": true, "pooled": true})
+		if !kept["distinct"] || !kept["pooled"] {
+			t.Errorf("%s: listed true, dictionary pages = %v", codec, kept)
+		}
+		pinned, pinnedSize := write(map[string]bool{"pooled": true})
+		if pinned["distinct"] || !pinned["pooled"] {
+			t.Errorf("%s: pooled only: %v", codec, pinned)
+		}
+		if codec != parquetio.CodecUncompressed && pinnedSize >= autoSize {
+			t.Errorf("%s: keeping the mid-cardinality dictionary didn't shrink the file: %d vs %d (both kept: %d)", codec, pinnedSize, autoSize, keptSize)
+		}
 	}
 }

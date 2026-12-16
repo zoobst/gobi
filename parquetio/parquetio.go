@@ -236,29 +236,43 @@ type WriteOptions struct {
 	// (gobi.ErrNullInRequired) before anything of that frame is
 	// written; an unknown name is gobi.ErrColumnNotFound. Columns
 	// whose field is already non-nullable are written REQUIRED
-	// without being listed.
+	// without being listed, and are checked for nulls the same way.
 	RequiredColumns []string
 
-	// DictionaryColumns turns dictionary encoding on or off per
-	// column, overriding the file default (on, or off under
-	// DisableDictionary). Dictionary encoding pays for repeated
-	// values; for a mostly-distinct column (ids, hashes, raw
-	// coordinates, timestamps) it costs encode time and bytes until
-	// the writer abandons the dictionary, so turn it off there:
+	// DictionaryColumns sets dictionary encoding per column:
 	//
-	//	DictionaryColumns: map[string]bool{"device_id": false, "ts": false}
+	//   - false: no dictionary; the column is PLAIN-encoded.
+	//   - true: dictionary-encoded, and the dictionary is kept (up to
+	//     arrow-go's dictionary page size limit).
+	//   - not listed: dictionary-encoded with an automatic check — when
+	//     the column's first batch is written, the dictionary is
+	//     dropped if it isn't smaller than the plain values. (With
+	//     DisableDictionary, not listed means no dictionary.)
 	//
-	// Don't rely on arrow-go to drop an unhelpful dictionary by
-	// itself: v18.7 checks every column when its first page is cut,
-	// but from v18.8 that check only runs for columns written without
-	// compression, so with a codec a mostly-distinct column keeps its
-	// dictionary unless it is turned off here.
+	// The automatic check is right for the two common cases: columns
+	// of repeated values keep their dictionary, and all-distinct
+	// columns (ids, hashes, raw coordinates, timestamps) drop it,
+	// which also makes them several times faster to encode. It
+	// misjudges two shapes, and those are what this option is for:
+	//
+	//   - Mid-cardinality values in no particular order (say each
+	//     value ~10 times): the first batch looks all-distinct, so the
+	//     dictionary is dropped although it would pay off over the row
+	//     group. Set true: about a quarter smaller in gobi's benchmark.
+	//   - Sorted values in short runs: the dictionary passes the check
+	//     but compresses worse than the plain values. Set false: less
+	//     than half the size in the same benchmark.
+	//
+	//	DictionaryColumns: map[string]bool{"device_id": true, "seq": false}
 	//
 	// A key is a top-level column name (for a nested column, every
 	// leaf under it) or a leaf's dotted Parquet path
 	// ("tags.list.element"). The generated bbox covering columns can
 	// be named too. A key that matches no column is an error.
-	// Columns with dictionary off are PLAIN-encoded.
+	//
+	// arrow-go itself (from v18.8) runs the automatic check only for
+	// columns written without compression; gobi applies it to every
+	// unlisted column, as it always has.
 	DictionaryColumns map[string]bool
 
 	// DisableDictionary turns dictionary encoding off for every
@@ -1249,20 +1263,29 @@ func writerProperties(opts *WriteOptions) ([]parquet.WriterProperty, []pqarrow.W
 
 // applyRequired returns f with opts.RequiredColumns marked required
 // (see gobi.Frame.WithRequired), holding its own references: release
-// it. With no RequiredColumns it is f itself, retained.
+// it. Columns whose field already says non-nullable are checked for
+// nulls as well, listed or not: Parquet has nowhere to put a null in a
+// REQUIRED column, so one would be written as a zero value.
 func applyRequired(f *gobi.Frame, opts *WriteOptions) (*gobi.Frame, error) {
-	if len(opts.RequiredColumns) == 0 {
+	cols := slices.Clone(opts.RequiredColumns)
+	for _, fld := range f.Schema().Fields() {
+		if !fld.Nullable && !slices.Contains(cols, fld.Name) {
+			cols = append(cols, fld.Name)
+		}
+	}
+	if len(cols) == 0 {
 		f.Retain()
 		return f, nil
 	}
-	out, err := f.WithRequired(opts.RequiredColumns...)
+	out, err := f.WithRequired(cols...)
 	if err != nil {
-		return nil, fmt.Errorf("parquetio: RequiredColumns: %w", err)
+		return nil, fmt.Errorf("parquetio: required column: %w", err)
 	}
 	return out, nil
 }
 
-// requiredSchema is schema with the named columns non-nullable.
+// requiredSchema is schema with the named columns non-nullable. Like
+// gobi.Frame.WithRequired, a name marks every column that carries it.
 func requiredSchema(schema *arrow.Schema, cols []string) (*arrow.Schema, error) {
 	if len(cols) == 0 {
 		return schema, nil
@@ -1273,36 +1296,58 @@ func requiredSchema(schema *arrow.Schema, cols []string) (*arrow.Schema, error) 
 		if len(idx) == 0 {
 			return nil, fmt.Errorf("parquetio: RequiredColumns: %w: %q", gobi.ErrColumnNotFound, c)
 		}
-		fields[idx[0]].Nullable = false
+		for _, i := range idx {
+			fields[i].Nullable = false
+		}
 	}
 	return arrow.NewSchemaWithEndian(fields, schemaMetadataPtr(schema), schema.Endianness()), nil
 }
 
-// dictionaryProps turns opts.DictionaryColumns into per-leaf writer
-// properties for a file with the given on-disk Arrow schema. A key
-// names a top-level column (every leaf under it) or one leaf's dotted
-// Parquet path.
+// dictionaryProps builds the per-leaf dictionary properties for a file
+// with the given on-disk Arrow schema: opts.DictionaryColumns (a key
+// names a top-level column — every leaf under it — or one leaf's
+// dotted Parquet path), and for every other leaf the automatic cost
+// check, which arrow-go alone applies only to uncompressed columns.
 func dictionaryProps(onDisk *arrow.Schema, opts *WriteOptions) ([]parquet.WriterProperty, error) {
-	if len(opts.DictionaryColumns) == 0 {
-		return nil, nil
-	}
 	sc, err := pqarrow.ToParquet(onDisk, nil, pqarrow.DefaultWriterProps())
 	if err != nil {
+		if len(opts.DictionaryColumns) == 0 {
+			return nil, nil // the writer reports the schema problem itself
+		}
 		return nil, fmt.Errorf("parquetio: DictionaryColumns: %w", err)
 	}
-	var props []parquet.WriterProperty
+	// Each leaf's explicit setting, if any; an exact leaf path wins
+	// over its top-level column's.
+	explicit := make([]*bool, sc.NumColumns())
 	for _, key := range slices.Sorted(maps.Keys(opts.DictionaryColumns)) {
+		on := opts.DictionaryColumns[key]
 		matched := false
 		for i := range sc.NumColumns() {
-			path := sc.Column(i).ColumnPath()
-			if path[0] == key || sc.Column(i).Path() == key {
-				props = append(props, parquet.WithDictionaryPath(path, opts.DictionaryColumns[key]))
+			col := sc.Column(i)
+			switch {
+			case col.Path() == key:
+				explicit[i] = &on
+				matched = true
+			case col.ColumnPath()[0] == key:
+				if _, exact := opts.DictionaryColumns[col.Path()]; !exact {
+					explicit[i] = &on
+				}
 				matched = true
 			}
 		}
 		if !matched {
 			return nil, fmt.Errorf("parquetio: DictionaryColumns[%q]: %w", key, gobi.ErrColumnNotFound)
 		}
+	}
+	props := make([]parquet.WriterProperty, 0, 2*sc.NumColumns())
+	for i := range sc.NumColumns() {
+		path := sc.Column(i).ColumnPath()
+		if on := explicit[i]; on != nil {
+			// true: a dictionary, kept; false: none (the check is moot).
+			props = append(props, parquet.WithDictionaryPath(path, *on), parquet.WithDictionaryCostFallbackPath(path, false))
+			continue
+		}
+		props = append(props, parquet.WithDictionaryCostFallbackPath(path, true))
 	}
 	return props, nil
 }

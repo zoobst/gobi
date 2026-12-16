@@ -21,14 +21,25 @@ import (
 // only once the sink has finished and closed: a failed plan leaves
 // path as it was (and no partial file), and a plan may read the file
 // it is replacing — ScanFile(p)…SinkFile(p) rewrites p in place.
+// A replaced file keeps its permission bits (its owner becomes the
+// writing process's, as for any newly created file); the temporary
+// file is readable only by its owner while it is written.
 func SinkFile(lf *gobi.LazyFrame, path string, opts *WriteOptions) (*FileStats, error) {
-	tmp, err := createTempBeside(path)
+	tmp, mode, err := createTempBeside(path)
 	if err != nil {
 		return nil, err
 	}
 	stats, err := Sink(lf, tmp, opts)
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
+	}
+	if err == nil {
+		// An existing destination keeps its permission bits; a new
+		// one gets what os.Create would have given it.
+		if fi, serr := os.Stat(path); serr == nil {
+			mode = fi.Mode().Perm()
+		}
+		err = os.Chmod(tmp.Name(), mode)
 	}
 	if err == nil {
 		err = os.Rename(tmp.Name(), path)
@@ -41,18 +52,34 @@ func SinkFile(lf *gobi.LazyFrame, path string, opts *WriteOptions) (*FileStats, 
 }
 
 // createTempBeside creates a new file next to path (same directory, so
-// the final rename stays on one filesystem) with the permissions
-// os.Create would give path.
-func createTempBeside(path string) (*os.File, error) {
+// the final rename stays on one filesystem). The file is private
+// (0600) while it is being written; mode is the permission bits
+// os.Create would give a new file here (0666 less the umask), for the
+// caller to apply when it is done.
+func createTempBeside(path string) (f *os.File, mode fs.FileMode, err error) {
 	for range 100 {
 		name := fmt.Sprintf("%s.%08x.tmp", path, rand.Uint32())
 		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
 		if errors.Is(err, fs.ErrExist) {
 			continue
 		}
-		return f, err
+		if err != nil {
+			return nil, 0, err
+		}
+		// Created with 0666 so the OS applies the umask and the default
+		// mode can be read back; narrowed before any data is written.
+		fi, err := f.Stat()
+		if err == nil {
+			err = f.Chmod(0o600)
+		}
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(name)
+			return nil, 0, err
+		}
+		return f, fi.Mode().Perm(), nil
 	}
-	return nil, fmt.Errorf("parquetio: SinkFile: no free temporary name beside %s", path)
+	return nil, 0, fmt.Errorf("parquetio: SinkFile: no free temporary name beside %s", path)
 }
 
 // Sink streams lf's result into w as one Parquet file: it runs the

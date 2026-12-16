@@ -20,7 +20,9 @@ var ErrNullInRequired = errors.New("gobi: null in a required column")
 //
 // Each named column must hold no nulls (ErrNullInRequired otherwise —
 // a dictionary index pointing at a null entry counts) and must exist
-// (ErrColumnNotFound). A column already required is left as it is.
+// (ErrColumnNotFound). A column already marked required is checked
+// for nulls all the same. With duplicate column names, every column
+// of that name is checked and marked.
 // Buffers are shared with f, not copied; release the result
 // independently of f.
 //
@@ -43,7 +45,10 @@ func (f *Frame) WithRequired(cols ...string) (*Frame, error) {
 	for i, s := range f.series {
 		field := s.field
 		field.Name = s.name
-		if want[s.name] && field.Nullable {
+		// Checked even when the field already says non-nullable: a
+		// frame built from Arrow arrays can carry such a field over
+		// nulls, and a writer would turn those into zero values.
+		if want[s.name] {
 			if row, ok := firstNull(s); ok {
 				return nil, fmt.Errorf("%w: column %q, row %d", ErrNullInRequired, s.name, row)
 			}

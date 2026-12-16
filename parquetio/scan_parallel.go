@@ -3,6 +3,7 @@ package parquetio
 import (
 	"os"
 	"runtime"
+	"slices"
 
 	"github.com/apache/arrow-go/v18/parquet/file"
 
@@ -50,19 +51,31 @@ func partitionRowGroups(path string, opts *ReadOptions) []func(cb func(*gobi.Fra
 
 // partitionSourceRowGroups is partitionRowGroups for any scan source.
 func partitionSourceRowGroups(src scanSource, opts *ReadOptions) []func(cb func(*gobi.Frame) error) error {
-	numRG, ok := src.rowGroups(opts)
-	if !ok {
-		return nil
+	// The row groups to read: the caller's explicit ReadOptions.RowGroups
+	// when set (in their order; a bad index surfaces from the worker
+	// that gets it, as it would serially), else every group.
+	var groups []int
+	if opts != nil && len(opts.RowGroups) > 0 {
+		groups = opts.RowGroups
+	} else {
+		numRG, ok := src.rowGroups(opts)
+		if !ok {
+			return nil
+		}
+		groups = make([]int, numRG)
+		for i := range groups {
+			groups[i] = i
+		}
 	}
 
-	workers := effectiveScanWorkers(opts, numRG)
+	workers := effectiveScanWorkers(opts, len(groups))
 	if workers <= 1 {
 		return nil
 	}
 
 	subs := make([]func(cb func(*gobi.Frame) error) error, workers)
-	perWorker := numRG / workers
-	remainder := numRG % workers
+	perWorker := len(groups) / workers
+	remainder := len(groups) % workers
 
 	start := 0
 	for i := range workers {
@@ -70,7 +83,7 @@ func partitionSourceRowGroups(src scanSource, opts *ReadOptions) []func(cb func(
 		if i < remainder {
 			end++ // spread the odd row-groups across the first few workers
 		}
-		s, e := start, end
+		rgs := slices.Clone(groups[start:end])
 		subs[i] = func(cb func(*gobi.Frame) error) error {
 			// Copy opts so we can override RowGroups without racing
 			// with sibling workers (opts.ScanWorkers is int, safe
@@ -78,10 +91,6 @@ func partitionSourceRowGroups(src scanSource, opts *ReadOptions) []func(cb func(
 			workerOpts := ReadOptions{}
 			if opts != nil {
 				workerOpts = *opts
-			}
-			rgs := make([]int, 0, e-s)
-			for j := s; j < e; j++ {
-				rgs = append(rgs, j)
 			}
 			workerOpts.RowGroups = rgs
 			// Streaming aggregate/filter/project downstream doesn't

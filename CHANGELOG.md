@@ -26,7 +26,9 @@ introduce breaking changes; check this file when upgrading.
     fields non-nullable, sharing its buffers.
     - **Errors:** a null in one of them returns the new
       `ErrNullInRequired`; a dictionary index pointing at a null entry
-      counts as a null.
+      counts as a null. Every named column is checked, even one whose
+      field already says non-nullable.
+    - **Duplicate names:** a name marks every column that carries it.
     - **Persistence:** eager operations keep the mark. Lazy plans
       compute every column as nullable.
   - **`parquetio.WriteOptions.RequiredColumns`** writes the named
@@ -37,19 +39,32 @@ introduce breaking changes; check this file when upgrading.
     - **`Writer`:** it accepts frames that carry those columns
       nullable. A frame with a null in one is rejected without ending
       the file.
+    - **Unlisted non-nullable fields:** the writers also check every
+      column whose field already says non-nullable. A null under such a
+      field used to be written as a zero value; it is now
+      `ErrNullInRequired`.
 - **Per-column dictionary control:
   `WriteOptions.DictionaryColumns` and `DisableDictionary`.**
-  - **Keys:** `DictionaryColumns` maps a column to on or off. A key is
-    a top-level name (covering every leaf of a nested column), a dotted
-    leaf path, or a generated bbox covering column. An unknown key is
-    an error. `DisableDictionary` turns the file default off.
-  - **Why it matters:** from arrow-go v18.8, a compressed
-    mostly-distinct column keeps its dictionary unless told otherwise.
-    Measured on arrow-go v18.9, on 1M rows with four mostly-distinct
-    columns and zstd, turning those columns off took the write from
-    292 ms to 118 ms and the file from 27.7 to 23.2 bytes per row.
-  - **On gobi's current arrow-go (v18.7):** it drops such dictionaries
-    itself, so the option changes little there.
+  `DictionaryColumns` maps a column to a setting:
+  - **`false`:** no dictionary; the column is PLAIN-encoded.
+  - **`true`:** dictionary-encoded, and the dictionary is kept.
+  - **Not listed:** dictionary-encoded with the automatic check gobi
+    has always had. The dictionary is dropped when the column's first
+    batch shows it isn't smaller than the plain values.
+
+  The automatic check handles repeated-value columns and all-distinct
+  columns well. Use the option for the two shapes it misjudges
+  (figures from 1M-row columns, zstd):
+  - **Mid-cardinality values in random order:** the first batch looks
+    all-distinct, so the dictionary is dropped. Setting `true` gave
+    4.2 instead of 5.2 bytes per row.
+  - **Sorted values in short runs:** the dictionary passes the check
+    but compresses worse. Setting `false` gave 1.6 instead of 3.6 bytes
+    per row.
+
+  A key is a top-level name (covering every leaf of a nested column), a
+  dotted leaf path, or a generated bbox covering column. An unknown key
+  is an error. `DisableDictionary` turns the file default off.
 - **`parquetio.ScanReader(r io.ReaderAt, size, opts)`** is `ScanFile`
   over bytes in memory or any `io.ReaderAt`. It has the same projection
   and predicate pushdown and the same parallel row-group streaming.
@@ -104,6 +119,20 @@ introduce breaking changes; check this file when upgrading.
       partial or temporary file.
     - A plan may read the file it replaces:
       `ScanFile(p)…SinkFile(p)` rewrites `p` in place.
+    - A replaced file keeps its permission bits. The temporary file is
+      owner-only (0600) while it is written.
+
+### Changed
+
+- **arrow-go v18.9.0** (from v18.7.0), in gobi and `contrib/athenaio`.
+  - **No change to files:** gobi's Parquet output for default options
+    is unchanged. From v18.8, arrow-go keeps the dictionary of every
+    compressed column. For mostly-distinct columns that meant files
+    about 14% larger and encodes several times slower. gobi therefore
+    keeps applying the automatic dictionary check to every column not
+    listed in `DictionaryColumns`.
+  - **Faster writes:** on a 1M-row, five-column zstd file, the write
+    took 110 ms, down from 145 ms, at the same 23.2 bytes per row.
 
 ### Fixed
 
@@ -112,6 +141,10 @@ introduce breaking changes; check this file when upgrading.
   sort as different values. With a second sort key, rows with the same
   (null) first key were not ordered together. They now tie, sort last,
   and fall through to the next key.
+- **A parallel scan honours `ReadOptions.RowGroups`.** With more than
+  one scan worker, `ScanFile` ignored an explicit row-group list and
+  read every group; with one worker it was correct. The listed groups
+  are now split across the workers. `ScanReader` shares the fix.
 - **`ScanFile` keeps the file's column order.** Projection pushdown
   asked the scan for its columns in alphabetical order. A plain
   `ScanFile(path).Collect()`, or one with only `Filter` / `WithColumn`

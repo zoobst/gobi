@@ -1,6 +1,8 @@
 package parquetio
 
 import (
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -47,5 +49,28 @@ func TestConformFrame(t *testing.T) {
 	defer other.Release()
 	if _, err := conformFrame(other, schema, 3); err == nil || !strings.Contains(err.Error(), "batch 3") {
 		t.Errorf("CRS change: err = %v", err)
+	}
+}
+
+// TestCreateTempBeside_Private — the temporary file is owner-only
+// while it is written, and reports the default mode to apply later.
+func TestCreateTempBeside_Private(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
+	f, mode, err := createTempBeside(filepath.Join(t.TempDir(), "out.parquet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("temporary file mode %o, want 0600", fi.Mode().Perm())
+	}
+	if mode&0o600 != 0o600 {
+		t.Errorf("default mode %o lacks owner read/write", mode)
 	}
 }
