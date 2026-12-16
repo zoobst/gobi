@@ -1,0 +1,250 @@
+package gobi
+
+import (
+	"context"
+	"errors"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+)
+
+// frameT builds a Frame from series, releasing each caller reference
+// and the Frame at test cleanup.
+func frameT(t *testing.T, series ...Series) *Frame {
+	t.Helper()
+	f, err := NewFrameFromSeries(series...)
+	for _, s := range series {
+		if s.Column() != nil {
+			s.Column().Release()
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(f.Release)
+	return f
+}
+
+func ints(t *testing.T, f *Frame, col string) []int64 {
+	t.Helper()
+	s, err := f.Column(col)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.Int64s()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestFrameSlice(t *testing.T) {
+	f := frameT(t, NewInt64Series("x", []int64{0, 1, 2, 3, 4}, nil))
+	for _, tc := range []struct {
+		off, n int
+		want   []int64
+	}{{1, 2, []int64{1, 2}}, {3, 99, []int64{3, 4}}, {5, 1, []int64{}}, {0, 0, []int64{}}} {
+		s, err := f.Slice(tc.off, tc.n)
+		if err != nil {
+			t.Fatalf("Slice(%d, %d): %v", tc.off, tc.n, err)
+		}
+		if got := ints(t, s, "x"); !slices.Equal(got, tc.want) {
+			t.Errorf("Slice(%d, %d) = %v, want %v", tc.off, tc.n, got, tc.want)
+		}
+		s.Release()
+	}
+	for _, bad := range [][2]int{{-1, 1}, {6, 0}, {0, -1}} {
+		if _, err := f.Slice(bad[0], bad[1]); !errors.Is(err, ErrRowOutOfRange) {
+			t.Errorf("Slice%v: err = %v", bad, err)
+		}
+	}
+	// The slice outlives the source frame's release.
+	g, _ := NewFrameFromSeries(NewInt64Series("x", []int64{7, 8, 9}, nil))
+	s, _ := g.Slice(1, 2)
+	g.Release()
+	if got := ints(t, s, "x"); !slices.Equal(got, []int64{8, 9}) {
+		t.Errorf("after source release: %v", got)
+	}
+	s.Release()
+}
+
+func TestPartitionBy(t *testing.T) {
+	f := frameT(t,
+		NewStringSeries("k", []string{"b", "a", "b", "", "a", "c"}, []bool{true, true, true, false, true, true}),
+		NewInt64Series("n", []int64{2, 1, 2, 9, 1, 3}, nil),
+		NewInt64Series("row", []int64{0, 1, 2, 3, 4, 5}, nil),
+	)
+	parts, err := f.PartitionBy("k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, p := range parts {
+			p.Frame.Release()
+		}
+	}()
+	type got struct {
+		key  any
+		rows []int64
+	}
+	var all []got
+	for _, p := range parts {
+		all = append(all, got{p.Keys[0], ints(t, p.Frame, "row")})
+	}
+	want := []got{{"a", []int64{1, 4}}, {"b", []int64{0, 2}}, {"c", []int64{5}}, {nil, []int64{3}}}
+	if len(all) != len(want) {
+		t.Fatalf("partitions %v, want %v", all, want)
+	}
+	for i := range want {
+		if all[i].key != want[i].key || !slices.Equal(all[i].rows, want[i].rows) {
+			t.Errorf("partition %d = %v, want %v", i, all[i], want[i])
+		}
+	}
+
+	// Two keys; keys stay usable after every partition is released.
+	two, err := f.PartitionBy("k", "n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := make([][]any, len(two))
+	for i, p := range two {
+		keys[i] = p.Keys
+		p.Frame.Release()
+	}
+	if len(keys) != 4 || keys[0][0] != "a" || keys[0][1] != int64(1) || keys[3][0] != nil {
+		t.Errorf("two-key partitions: %v", keys)
+	}
+
+	// NaN keys form one partition, after the numbers.
+	nf := frameT(t, NewFloat64Series("x", []float64{math.NaN(), 1, math.NaN(), 1}, nil))
+	np, err := nf.PartitionBy("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(np) != 2 || np[0].Keys[0] != 1.0 || np[0].Frame.NumRows() != 2 || np[1].Frame.NumRows() != 2 {
+		t.Errorf("NaN partitions: %d", len(np))
+	}
+	for _, p := range np {
+		p.Frame.Release()
+	}
+
+	if _, err := f.PartitionBy(); err == nil {
+		t.Error("no keys: no error")
+	}
+	if _, err := f.PartitionBy("nope"); !errors.Is(err, ErrColumnNotFound) {
+		t.Errorf("missing key: err = %v", err)
+	}
+	empty, _ := f.Slice(0, 0)
+	defer empty.Release()
+	if p, err := empty.PartitionBy("k"); err != nil || len(p) != 0 {
+		t.Errorf("empty: %v, %v", p, err)
+	}
+}
+
+func TestCast_Timestamp(t *testing.T) {
+	db := array.NewDate32Builder(memory.DefaultAllocator)
+	db.Append(arrow.Date32FromTime(time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)))
+	db.AppendNull()
+	date := SeriesFromArray(arrow.Field{Name: "d", Type: arrow.FixedWidthTypes.Date32, Nullable: true}, db.NewArray())
+	db.Release()
+	far, err := NewTimestampSeriesUnit("far", []time.Time{time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC), {}}, []bool{true, false}, arrow.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fine, err := NewTimestampSeriesUnit("fine", []time.Time{time.Unix(1, 999_999), time.Unix(-1, -999_999)}, nil, arrow.Nanosecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := frameT(t, NewInt64Series("i", []int64{1_700_000_000_123, 0}, []bool{true, false}), date, far, fine)
+
+	cast := func(col string, unit arrow.TimeUnit, tz string) ([]time.Time, []bool, error) {
+		out, err := f.Lazy().Select(Col(col).Cast(&arrow.TimestampType{Unit: unit, TimeZone: tz})).Collect()
+		if err != nil {
+			return nil, nil, err
+		}
+		defer out.Release()
+		s, _ := out.Column(out.ColumnNames()[0])
+		if tt := s.DataType().(*arrow.TimestampType); tt.Unit != unit || tt.TimeZone != tz {
+			t.Errorf("%s: type %s", col, tt)
+		}
+		v, nulls, err := s.AsTimes()
+		return v, nulls, err
+	}
+	v, nulls, err := cast("i", arrow.Millisecond, "UTC")
+	if err != nil || v[0].UnixMilli() != 1_700_000_000_123 || !nulls[1] {
+		t.Errorf("Int64 → ms: %v %v %v", v, nulls, err)
+	}
+	v, nulls, err = cast("d", arrow.Microsecond, "")
+	if err != nil || !v[0].Equal(time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)) || !nulls[1] {
+		t.Errorf("Date32 → us: %v %v %v", v, nulls, err)
+	}
+	v, _, err = cast("far", arrow.Millisecond, "America/New_York")
+	if err != nil || !v[0].Equal(time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("s → ms, relabeled zone keeps the instant: %v %v", v, err)
+	}
+	if _, _, err := cast("far", arrow.Nanosecond, "UTC"); !errors.Is(err, ErrExprTypeMismatch) {
+		t.Errorf("s → ns overflow: err = %v", err)
+	}
+	// ns → ms truncates toward zero.
+	v, _, err = cast("fine", arrow.Millisecond, "")
+	if err != nil || v[0].UnixMilli() != 1000 || v[1].UnixMilli() != -1000 {
+		t.Errorf("ns → ms: %v %v", v, err)
+	}
+
+	s := frameT(t, NewStringSeries("s", []string{"2024-01-01"}, nil), NewFloat64Series("x", []float64{1}, nil))
+	for col, hint := range map[string]string{"s": "StrToTime", "x": "Timestamp targets take"} {
+		_, err := s.Lazy().Select(Col(col).Cast(&arrow.TimestampType{Unit: arrow.Second})).Collect()
+		if !errors.Is(err, ErrExprTypeMismatch) || !strings.Contains(err.Error(), hint) {
+			t.Errorf("%s → Timestamp: err = %v", col, err)
+		}
+	}
+}
+
+func TestCollectChunksFunc(t *testing.T) {
+	const n = 3*defaultBatchRows + 17
+	vals := make([]int64, n)
+	for i := range vals {
+		vals[i] = int64(i)
+	}
+	f := frameT(t, NewInt64Series("x", vals, nil))
+	lf := f.Lazy().Filter(Col("x").Ge(Lit(int64(10)))).WithColumn("y", Col("x").Mul(Lit(int64(2))))
+
+	rows, batches := 0, 0
+	var sum int64
+	if err := lf.CollectChunksFunc(func(b *Frame) error {
+		batches++
+		rows += b.NumRows()
+		for _, y := range ints(t, b, "y") {
+			sum += y
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := int64(0)
+	for i := int64(10); i < n; i++ {
+		want += 2 * i
+	}
+	if rows != n-10 || sum != want || batches < 2 {
+		t.Errorf("rows %d sum %d batches %d; want %d rows, sum %d, >1 batch", rows, sum, batches, n-10, want)
+	}
+
+	stop := errors.New("stop")
+	if err := lf.CollectChunksFunc(func(*Frame) error { return stop }); !errors.Is(err, ErrChunksAborted) || !errors.Is(err, stop) {
+		t.Errorf("abort: err = %v", err)
+	}
+	if err := f.Lazy().SelectCols("nope").CollectChunksFunc(func(*Frame) error { return nil }); !errors.Is(err, ErrColumnNotFound) {
+		t.Errorf("plan error: err = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := lf.CollectChunksFuncContext(ctx, func(*Frame) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled: err = %v", err)
+	}
+}

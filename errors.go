@@ -10,6 +10,9 @@ var (
 	ErrRowOutOfRange      = errors.New("gobi: row index out of range")
 	ErrEmptyFrame         = errors.New("gobi: empty dataframe")
 	ErrNotGeometry        = errors.New("gobi: column is not a geometry column")
+	// ErrChunksAborted wraps the error a CollectChunksFunc callback
+	// returned, so callers can tell it from an execution error.
+	ErrChunksAborted = errors.New("gobi: chunk callback returned error")
 	// ErrInvalidGeometryCRS: a geometry field's gobi:crs_epsg tag is
 	// present but isn't a decimal EPSG code. Refused rather than read as
 	// "no CRS", which would mislabel or misread the coordinates.

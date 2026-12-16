@@ -11,12 +11,22 @@ import (
 )
 
 // Cast returns an expression that converts the inner column to the
-// given arrow data type. Numeric-to-numeric conversions are supported
-// today; boolean / date-time conversions are follow-ups. To turn a
-// String column into times, use StrToTime or StrToDate, which take
-// the layout to parse with.
+// given arrow data type. Numeric-to-numeric and →Timestamp conversions
+// are supported. To turn a String column into times, use StrToTime or
+// StrToDate, which take the layout to parse with.
 //
-// Supported source→target combinations (v1, numeric-to-numeric only):
+// Timestamp targets (any unit, any time zone):
+//
+//   - Timestamp ← Timestamp: the same instants in the target unit and
+//     zone. A coarser unit truncates (ns→ms drops sub-millisecond
+//     digits, toward zero); a finer one that can't hold a value (a
+//     year-3000 second count in ns) is an error, not a wrapped value.
+//     Changing only the zone relabels: the instants don't move.
+//   - Timestamp ← Date32 / Date64: midnight UTC of each date.
+//   - Timestamp ← Int64: each value is a count of the target's unit
+//     since the Unix epoch (Cast(Timestamp[ms]) reads milliseconds).
+//
+// Numeric source→target combinations:
 //
 //   - Float64 ← {Float32, Int64, Int32, Uint64, Uint32}
 //   - Int64   ← {Float64, Float32, Int32, Uint32}
@@ -104,15 +114,24 @@ func castSeries(s Series, target arrow.DataType) (Series, error) {
 	if arrow.TypeEqual(s.DataType(), target) {
 		return s, nil
 	}
-	// Whitelist: only numeric targets. arrow-go's cast surface is
-	// broader (String↔Int, Date↔Timestamp, etc.) but the previous
-	// gobi.Cast contract stopped at numeric-to-numeric; keep that
-	// contract stable until each additional path is deliberately
-	// exposed with its own semantic pass.
+	// Whitelist: numeric targets, and Timestamp from Timestamp / Date /
+	// Int64. arrow-go's cast surface is broader (String↔Int, etc.);
+	// each further path is exposed only with its own semantic pass.
 	switch target.ID() {
 	case arrow.FLOAT64, arrow.FLOAT32,
 		arrow.INT64, arrow.INT32,
 		arrow.UINT64, arrow.UINT32:
+	case arrow.TIMESTAMP:
+		switch s.DataType().ID() {
+		case arrow.TIMESTAMP, arrow.DATE32, arrow.DATE64, arrow.INT64:
+		default:
+			hint := "Timestamp targets take Timestamp, Date32, Date64 or Int64"
+			if isStringLike(s.DataType().ID()) {
+				hint = "parse strings with StrToTime / StrToDate"
+			}
+			return Series{}, fmt.Errorf("%w: Cast %s → %s: %s",
+				ErrExprTypeMismatch, s.DataType(), target, hint)
+		}
 	default:
 		hint := ""
 		if isStringLike(s.DataType().ID()) {
@@ -122,7 +141,7 @@ func castSeries(s Series, target arrow.DataType) (Series, error) {
 			}
 		}
 		return Series{}, fmt.Errorf(
-			"%w: Cast: unsupported target type %s (v1 covers Float32/64, Int32/64, Uint32/64)%s",
+			"%w: Cast: unsupported target type %s (covers Float32/64, Int32/64, Uint32/64 and Timestamp)%s",
 			ErrExprTypeMismatch, target, hint)
 	}
 
@@ -134,9 +153,10 @@ func castSeries(s Series, target arrow.DataType) (Series, error) {
 	pool := memory.DefaultAllocator
 	opts := &compute.CastOptions{
 		ToType:             target,
-		AllowIntOverflow:   true, // matches Go's silent wrap on int narrowing
-		AllowFloatTruncate: true, // matches Go's silent truncate on float→int
-		AllowTimeTruncate:  true, // preserved for future timestamp targets
+		AllowIntOverflow:   true,  // matches Go's silent wrap on int narrowing
+		AllowFloatTruncate: true,  // matches Go's silent truncate on float→int
+		AllowTimeTruncate:  true,  // ns→ms etc. truncate, like float→int
+		AllowTimeOverflow:  false, // s→ns of an out-of-range time is an error
 	}
 
 	chunks := s.col.Data().Chunks()

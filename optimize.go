@@ -593,21 +593,19 @@ func pushProjection(p LogicalPlan, neededOut map[string]struct{}) (LogicalPlan, 
 		if len(neededOut) == 0 {
 			return p, false
 		}
-		cols := setToSortedSlice(neededOut)
-		// Intersect with the scan's declared schema so we don't ask
-		// for columns the source doesn't have.
+		// Ask for the needed columns in the scan's own schema order
+		// (dropping any the source doesn't have): operators above the
+		// scan pass its column order through to the result, so a
+		// sorted list here would reorder a plain ScanFile(...).Collect().
+		var cols []string
 		if sch := n.Schema(); sch != nil && len(sch.Fields()) > 0 {
-			have := make(map[string]struct{}, len(sch.Fields()))
 			for _, f := range sch.Fields() {
-				have[f.Name] = struct{}{}
-			}
-			filtered := cols[:0]
-			for _, c := range cols {
-				if _, ok := have[c]; ok {
-					filtered = append(filtered, c)
+				if _, ok := neededOut[f.Name]; ok {
+					cols = append(cols, f.Name)
 				}
 			}
-			cols = filtered
+		} else {
+			cols = setToSortedSlice(neededOut)
 		}
 		if len(cols) == 0 {
 			return p, false

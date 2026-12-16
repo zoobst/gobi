@@ -3,6 +3,7 @@ package gobi
 import (
 	"context"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -335,6 +336,64 @@ func (lf *LazyFrame) Collect() (*Frame, error) {
 		}
 	}
 	return f, nil
+}
+
+// CollectChunksFunc executes the plan like Collect but hands each
+// record batch to fn as it is produced, instead of concatenating them
+// into one Frame — so a pipeline of streaming operators (scan,
+// Filter, Select, WithColumn, Limit, …) runs in roughly one batch of
+// memory, and its output can go straight to a writer
+// (parquetio.Sink). Blocking operators (SortBy, GroupBy, Join, Tail)
+// still gather their whole input before emitting.
+//
+// Batches arrive in the executor's order — for a parallel scan that
+// isn't file order (as with Collect). Empty batches are skipped. Each
+// Frame is released after fn returns; call Retain inside fn to keep
+// one. An error from fn stops execution and comes back wrapped in
+// ErrChunksAborted; an execution error is returned as-is.
+func (lf *LazyFrame) CollectChunksFunc(fn func(*Frame) error) error {
+	return lf.CollectChunksFuncContext(context.Background(), fn)
+}
+
+// CollectChunksFuncContext is CollectChunksFunc with a context:
+// canceling ctx stops the scan and returns ctx's error.
+func (lf *LazyFrame) CollectChunksFuncContext(ctx context.Context, fn func(*Frame) error) error {
+	plan := Optimize(lf.plan)
+	op, err := Compile(plan)
+	if err != nil {
+		return err
+	}
+	defer op.Close()
+	meta := plan.PartitionMetadata()
+	for {
+		batch, err := op.Next(ctx)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if batch == nil {
+			continue
+		}
+		if batch.NumRows() == 0 {
+			batch.Release()
+			continue
+		}
+		frame, err := batchToFrame(batch)
+		batch.Release()
+		if err != nil {
+			return err
+		}
+		if meta != nil {
+			frame.WithPartitionMeta(meta)
+		}
+		cbErr := fn(frame)
+		frame.Release()
+		if cbErr != nil {
+			return fmt.Errorf("%w: %w", ErrChunksAborted, cbErr)
+		}
+	}
 }
 
 // CollectRaw skips both the optimizer AND the streaming executor,

@@ -5,6 +5,61 @@ All notable changes to gobi are documented here. Format follows
 follow [SemVer](https://semver.org). Pre-1.0 minor versions may
 introduce breaking changes; check this file when upgrading.
 
+## [v0.5.11]
+
+### Added
+
+- **`Expr.Cast` to Timestamp.** It accepts any unit and time zone, from
+  three kinds of source:
+  - **Timestamp:** the same instants in the new unit and zone. A
+    coarser unit truncates toward zero. A value the finer unit can't
+    hold is an error, not a wrapped value.
+  - **Date32 / Date64:** midnight UTC.
+  - **Int64:** a count of the target unit since the epoch.
+
+  Strings still go through `StrToTime` / `StrToDate`, and the error
+  says so.
+- **`Frame.Slice(offset, length)`** returns a zero-copy range of rows.
+  The length is clamped at the end; an out-of-range offset returns
+  `ErrRowOutOfRange`.
+- **`Frame.PartitionBy(keys...)`** splits a frame into one `Partition`
+  per distinct key combination, like Polars' `partition_by`. Each
+  `Partition` has `Keys` and a `Frame`.
+  - **Order:** partitions come in ascending key order, with nulls last
+    and NaN keys grouped together. Rows keep their order within a
+    partition.
+  - **Cost:** one sort of the frame, then zero-copy slices, so
+    splitting costs one copy of the frame, not one per partition.
+  - **Use with parquetio:** hand the partitions to `WriteFile` for one
+    file per key, or to `NewWriter` + `EndRowGroup` for one row group
+    per key.
+- **`LazyFrame.CollectChunksFunc(fn)`** (and `CollectChunksFuncContext`)
+  runs a plan like `Collect` but hands each batch to `fn` instead of
+  concatenating them.
+  - **Memory:** a streaming pipeline runs in about one batch of memory.
+    Blocking operators (`SortBy`, `GroupBy`, `Join`) still gather their
+    input first.
+  - **Errors:** an error from `fn` comes back wrapped in the new
+    `ErrChunksAborted`.
+- **`parquetio.Sink(lf, w, opts)` / `SinkFile(lf, path, opts)`** stream
+  a plan into a Parquet file through a `Writer`, without collecting it,
+  like Polars' `sink_parquet`.
+  - **Schema:** the file's schema is the first batch's, with every
+    field nullable. Later batches must match its names, types and field
+    metadata, so a CRS that changes mid-stream is an error.
+  - **Empty results:** a plan with no rows writes an empty file with
+    the plan's schema.
+  - **Not supported:** `HilbertSort`, which needs every row at once.
+  - **Failures:** `SinkFile` removes its partial file.
+
+### Fixed
+
+- **`ScanFile` keeps the file's column order.** Projection pushdown
+  asked the scan for its columns in alphabetical order. A plain
+  `ScanFile(path).Collect()`, or one with only `Filter` / `WithColumn`
+  on top, returned `[geometry lat lon]` for a file written as
+  `[lon lat geometry]`. An explicit `Select` was unaffected.
+
 ## [v0.5.10]
 
 ### Fixed
