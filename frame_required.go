@@ -66,6 +66,24 @@ func (f *Frame) WithRequired(cols ...string) (*Frame, error) {
 	}, nil
 }
 
+// CheckRequired reports ErrNullInRequired if any column whose field is
+// non-nullable holds a null (a dictionary index pointing at a null
+// entry counts). It goes by position, so columns that share a name are
+// each judged by their own field, and it changes nothing. Writers call
+// it: a null under a non-nullable field has no representation in a
+// REQUIRED Parquet column and would be written as a zero value.
+func (f *Frame) CheckRequired() error {
+	for i, s := range f.series {
+		if s.field.Nullable {
+			continue
+		}
+		if row, ok := firstNull(s); ok {
+			return fmt.Errorf("%w: column %d (%q), row %d", ErrNullInRequired, i, s.name, row)
+		}
+	}
+	return nil
+}
+
 // firstNull returns the row of s's first null, resolving dictionaries
 // so an index that points at a null entry counts.
 func firstNull(s Series) (row int, ok bool) {

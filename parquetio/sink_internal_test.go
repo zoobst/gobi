@@ -1,6 +1,7 @@
 package parquetio
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -52,13 +53,15 @@ func TestConformFrame(t *testing.T) {
 	}
 }
 
-// TestCreateTempBeside_Private — the temporary file is owner-only
-// while it is written, and reports the default mode to apply later.
-func TestCreateTempBeside_Private(t *testing.T) {
+// TestSinkTempFile_PrivateFromCreation — the file that receives the
+// rows is created owner-only (never wider, even for a moment), and the
+// default mode for a new destination comes from an empty probe.
+func TestSinkTempFile_PrivateFromCreation(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX permission bits")
 	}
-	f, mode, err := createTempBeside(filepath.Join(t.TempDir(), "out.parquet"))
+	dir := t.TempDir()
+	f, err := createBeside(filepath.Join(dir, "out.parquet"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +73,20 @@ func TestCreateTempBeside_Private(t *testing.T) {
 	if fi.Mode().Perm() != 0o600 {
 		t.Errorf("temporary file mode %o, want 0600", fi.Mode().Perm())
 	}
-	if mode&0o600 != 0o600 {
-		t.Errorf("default mode %o lacks owner read/write", mode)
+
+	ref, err := os.Create(filepath.Join(dir, "ref"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref.Close()
+	refInfo, _ := os.Stat(filepath.Join(dir, "ref"))
+	mode, err := defaultFileMode(filepath.Join(dir, "out.parquet"))
+	if err != nil || mode != refInfo.Mode().Perm() {
+		t.Errorf("defaultFileMode = %o, %v; os.Create gives %o", mode, err, refInfo.Mode().Perm())
+	}
+	// The probe is gone: only the temporary file and ref remain.
+	left, _ := filepath.Glob(filepath.Join(dir, "*"))
+	if len(left) != 2 {
+		t.Errorf("files left: %v", left)
 	}
 }

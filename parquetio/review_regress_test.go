@@ -175,3 +175,51 @@ func TestRequiredColumns_DuplicateNames(t *testing.T) {
 		back.Release()
 	}
 }
+
+// TestWrite_DuplicateNamesKeepOwnNullability — with a required x and a
+// nullable x, a default write checks each by position and changes
+// neither: the nullable one (holding a null) stays optional, and
+// Writer accepts the same frame.
+func TestWrite_DuplicateNamesKeepOwnNullability(t *testing.T) {
+	b := array.NewInt64Builder(memory.DefaultAllocator)
+	b.AppendValues([]int64{1, 2}, nil)
+	req := gobi.SeriesFromArray(arrow.Field{Name: "x", Type: arrow.PrimitiveTypes.Int64, Nullable: false}, b.NewArray())
+	b.AppendValues([]int64{3, 0}, []bool{true, false})
+	opt := gobi.SeriesFromArray(arrow.Field{Name: "x", Type: arrow.PrimitiveTypes.Int64, Nullable: true}, b.NewArray())
+	b.Release()
+	schema := arrow.NewSchema([]arrow.Field{req.Column().Field(), opt.Column().Field()}, nil)
+	f, err := gobi.NewFrame(schema, []arrow.Column{*req.Column(), *opt.Column()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Release()
+
+	var buf bytes.Buffer
+	if err := parquetio.Write(f, &buf, nil); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	back, err := parquetio.ReadReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer back.Release()
+	if back.Schema().Field(0).Nullable || !back.Schema().Field(1).Nullable {
+		t.Errorf("Write changed nullability: %v", back.Schema())
+	}
+	second, _ := back.ColumnAt(1)
+	if second.NullCount() != 1 {
+		t.Errorf("second x: %d nulls, want 1", second.NullCount())
+	}
+
+	buf.Reset()
+	w, err := parquetio.NewWriter(&buf, f.Schema(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Write(f); err != nil {
+		t.Errorf("Writer.Write: %v", err)
+	}
+	if _, err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

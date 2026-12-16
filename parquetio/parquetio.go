@@ -1264,22 +1264,20 @@ func writerProperties(opts *WriteOptions) ([]parquet.WriterProperty, []pqarrow.W
 // applyRequired returns f with opts.RequiredColumns marked required
 // (see gobi.Frame.WithRequired), holding its own references: release
 // it. Columns whose field already says non-nullable are checked for
-// nulls as well, listed or not: Parquet has nowhere to put a null in a
-// REQUIRED column, so one would be written as a zero value.
+// nulls too, by position and without being changed: Parquet has
+// nowhere to put a null in a REQUIRED column, so one would be written
+// as a zero value.
 func applyRequired(f *gobi.Frame, opts *WriteOptions) (*gobi.Frame, error) {
-	cols := slices.Clone(opts.RequiredColumns)
-	for _, fld := range f.Schema().Fields() {
-		if !fld.Nullable && !slices.Contains(cols, fld.Name) {
-			cols = append(cols, fld.Name)
-		}
+	if err := f.CheckRequired(); err != nil {
+		return nil, fmt.Errorf("parquetio: %w", err)
 	}
-	if len(cols) == 0 {
+	if len(opts.RequiredColumns) == 0 {
 		f.Retain()
 		return f, nil
 	}
-	out, err := f.WithRequired(cols...)
+	out, err := f.WithRequired(opts.RequiredColumns...)
 	if err != nil {
-		return nil, fmt.Errorf("parquetio: required column: %w", err)
+		return nil, fmt.Errorf("parquetio: RequiredColumns: %w", err)
 	}
 	return out, nil
 }

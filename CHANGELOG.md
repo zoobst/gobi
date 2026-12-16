@@ -42,7 +42,9 @@ introduce breaking changes; check this file when upgrading.
     - **Unlisted non-nullable fields:** the writers also check every
       column whose field already says non-nullable. A null under such a
       field used to be written as a zero value; it is now
-      `ErrNullInRequired`.
+      `ErrNullInRequired`. The check goes by position and changes no
+      field, so columns that share a name keep their own nullability.
+      It is also available as `Frame.CheckRequired()`.
 - **Per-column dictionary control:
   `WriteOptions.DictionaryColumns` and `DisableDictionary`.**
   `DictionaryColumns` maps a column to a setting:
@@ -120,7 +122,7 @@ introduce breaking changes; check this file when upgrading.
     - A plan may read the file it replaces:
       `ScanFile(p)…SinkFile(p)` rewrites `p` in place.
     - A replaced file keeps its permission bits. The temporary file is
-      owner-only (0600) while it is written.
+      created owner-only (0600) and widened only once it is complete.
 
 ### Changed
 
