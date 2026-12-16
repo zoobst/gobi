@@ -223,3 +223,83 @@ func TestScanFile_KeepsColumnOrder(t *testing.T) {
 		f.Release()
 	}
 }
+
+// noTempFiles fails if SinkFile left a temporary file in dir.
+func noTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	left, err := filepath.Glob(filepath.Join(dir, "*.tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) > 0 {
+		t.Errorf("temporary files left behind: %v", left)
+	}
+}
+
+// TestSinkFile_InPlaceAndFailedPlan — SinkFile writes beside the
+// destination and renames at the end, so a plan can rewrite the file
+// it reads, and a failed plan leaves an existing destination as it was.
+func TestSinkFile_InPlaceAndFailedPlan(t *testing.T) {
+	path := sinkFixture(t, 3000)
+	dir := filepath.Dir(path)
+
+	// Rewrite in place: keep lat < 50.
+	stats, err := parquetio.SinkFile(parquetio.ScanFile(path, nil).Filter(gobi.Col("lat").Lt(gobi.Lit(50.0))), path, nil)
+	if err != nil {
+		t.Fatalf("in-place sink: %v", err)
+	}
+	got, err := parquetio.ReadFile(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.NumRows != 1500 || got.NumRows() != 1500 {
+		t.Errorf("in place: stats %d rows, file %d; want 1500", stats.NumRows, got.NumRows())
+	}
+	got.Release()
+	noTempFiles(t, dir)
+
+	// A failing plan (missing column) with the same source and
+	// destination: the file must survive untouched.
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parquetio.SinkFile(parquetio.ScanFile(path, nil).SelectCols("nope"), path, nil); !errors.Is(err, gobi.ErrColumnNotFound) {
+		t.Errorf("failing plan: err = %v", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("destination lost after a failed sink: %v", err)
+	}
+	if !slices.Equal(before, after) {
+		t.Error("destination changed by a failed sink")
+	}
+	noTempFiles(t, dir)
+}
+
+// TestSinkFile_KeepsSchemaMetadata — a custom footer entry on the
+// source survives a scan → sink, as it does a read → WriteFile, and
+// the writer's own "geo" entry isn't duplicated.
+func TestSinkFile_KeepsSchemaMetadata(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "in.parquet")
+	src := pointFrame(t, []float64{1, 2, 3}, []float64{1, 2, 3}, 0)
+	if err := parquetio.WriteFile(src, in, &parquetio.WriteOptions{KeyValueMetadata: map[string]string{"dataset_version": "7"}}); err != nil {
+		t.Fatal(err)
+	}
+	for name, lf := range map[string]*gobi.LazyFrame{
+		"rows":    parquetio.ScanFile(in, nil).Filter(gobi.Col("lat").Lt(gobi.Lit(3.0))),
+		"no rows": parquetio.ScanFile(in, nil).Filter(gobi.Col("lat").Gt(gobi.Lit(99.0))),
+	} {
+		out := filepath.Join(dir, "out.parquet")
+		if _, err := parquetio.SinkFile(lf, out, nil); err != nil {
+			t.Fatal(err)
+		}
+		if v := footerValues(t, out, "dataset_version"); len(v) != 1 || v[0] != "7" {
+			t.Errorf("%s: dataset_version = %v, want [7]", name, v)
+		}
+		if g := footerValues(t, out, gobi.GeoParquetMetadataKey); len(g) != 1 {
+			t.Errorf("%s: geo footer entries = %d, want 1", name, len(g))
+		}
+	}
+}

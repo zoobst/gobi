@@ -3,10 +3,10 @@ package gobi
 import (
 	"bytes"
 	"fmt"
-	"math"
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 )
 
 // Slice returns the length rows starting at offset, sharing f's
@@ -23,8 +23,15 @@ func (f *Frame) Slice(offset, length int) (*Frame, error) {
 }
 
 // Partition is one group of rows from PartitionBy: the key values the
-// rows share (one per key column, in key order; nil for a null key)
-// and the rows themselves.
+// rows share (one per key column, in key order) and the rows
+// themselves.
+//
+// A key is nil for a null, else a Go value that owns its memory:
+// int8…int64 / uint8…uint64, float32 / float64, bool, string, []byte
+// (binary types), and Arrow's value types for the rest —
+// arrow.Timestamp, arrow.Date32 / Date64, arrow.Time32 / Time64,
+// arrow.Duration, float16.Num, decimal128.Num / decimal256.Num.
+// Dictionary-encoded keys give their dictionary's value.
 type Partition struct {
 	Keys  []any
 	Frame *Frame
@@ -50,8 +57,9 @@ type Partition struct {
 //	    p.Frame.Release()
 //	}
 //
-// Key columns can be of any type SortBy accepts. NaN keys form one
-// partition (after the other values), as do null keys.
+// Key columns can be of any type SortBy accepts, and rows share a
+// partition exactly when SortBy's comparison ties them: NaN keys form
+// one partition (after the other values), as do null keys.
 func (f *Frame) PartitionBy(keys ...string) ([]Partition, error) {
 	if len(keys) == 0 {
 		return nil, fmt.Errorf("gobi: PartitionBy requires at least one key")
@@ -69,101 +77,100 @@ func (f *Frame) PartitionBy(keys ...string) ([]Partition, error) {
 	}
 	defer sorted.Release()
 
-	keyChunks := make([][]arrow.Array, len(keys))
+	// Group with the comparators the sort used, so "same key" means
+	// exactly what the sort meant by it — for every type SortBy
+	// accepts, and for nulls and NaNs however they are encoded.
+	arrs := make([]arrow.Array, len(keys))
+	cmps := make([]rowComparator, len(keys))
 	for i, k := range keys {
 		s, err := sorted.Column(k)
 		if err != nil {
 			return nil, err
 		}
-		keyChunks[i] = s.col.Data().Chunks()
-	}
-	rowKey := func(row int) ([]any, error) {
-		vals := make([]any, len(keys))
-		for i, chunks := range keyChunks {
-			arr, local := locateChunk(chunks, row)
-			v, err := readArrayScalar(arr, local)
-			if err != nil {
-				return nil, fmt.Errorf("gobi: PartitionBy key %q row %d: %w", keys[i], row, err)
-			}
-			// Strings and bytes alias the Arrow buffer; Keys must
-			// outlive the partitions' release, so copy them.
-			switch x := v.(type) {
-			case string:
-				v = strings.Clone(x)
-			case []byte:
-				v = bytes.Clone(x)
-			}
-			vals[i] = v
+		arr, release, err := seriesAsArray(s)
+		if err != nil {
+			return nil, fmt.Errorf("gobi: PartitionBy key %q: %w", k, err)
 		}
-		return vals, nil
+		defer release()
+		if cmps[i], err = arrayComparator(arr, false); err != nil {
+			return nil, fmt.Errorf("gobi: PartitionBy key %q: %w", k, err)
+		}
+		arrs[i] = arr
+	}
+	sameKey := func(a, b int) bool {
+		for _, cmp := range cmps {
+			if cmp(a, b) != 0 {
+				return false
+			}
+		}
+		return true
 	}
 
 	var out []Partition
-	release := func() {
-		for _, p := range out {
-			p.Frame.Release()
-		}
-	}
-	start := 0
-	cur, err := rowKey(0)
-	if err != nil {
-		return nil, err
-	}
 	n := sorted.NumRows()
+	start := 0
 	for row := 1; row <= n; row++ {
-		var next []any
-		if row < n {
-			if next, err = rowKey(row); err != nil {
-				release()
-				return nil, err
-			}
-			if keysEqual(cur, next) {
-				continue
-			}
+		if row < n && sameKey(row-1, row) {
+			continue
 		}
-		out = append(out, Partition{Keys: cur, Frame: sorted.slice(int64(start), int64(row))})
-		start, cur = row, next
+		vals := make([]any, len(keys))
+		for i, arr := range arrs {
+			v, err := partitionKeyValue(arr, start)
+			if err != nil {
+				for _, p := range out {
+					p.Frame.Release()
+				}
+				return nil, fmt.Errorf("gobi: PartitionBy key %q: %w", keys[i], err)
+			}
+			vals[i] = v
+		}
+		out = append(out, Partition{Keys: vals, Frame: sorted.slice(int64(start), int64(row))})
+		start = row
 	}
 	return out, nil
 }
 
-// locateChunk maps a row across chunks laid end to end to (chunk,
-// local row). Partition keys come from a sorted (single-chunk) copy,
-// so this is a direct hit in practice.
-func locateChunk(chunks []arrow.Array, row int) (arrow.Array, int) {
-	for _, c := range chunks {
-		if row < c.Len() {
-			return c, row
-		}
-		row -= c.Len()
+// partitionKeyValue reads row i of a key column as a Go value that
+// owns its memory: nil for a null (including a dictionary index that
+// points at a null entry). Covers every type arrayComparator sorts.
+func partitionKeyValue(arr arrow.Array, i int) (any, error) {
+	arr, i = resolveDictionary(arr, i)
+	if arr.IsNull(i) {
+		return nil, nil
 	}
-	return chunks[len(chunks)-1], row
-}
-
-// keysEqual compares two rows' key values for partitioning: nil (null)
-// equals nil, NaN equals NaN, and []byte compares by content.
-func keysEqual(a, b []any) bool {
-	for i := range a {
-		if !keyValueEqual(a[i], b[i]) {
-			return false
-		}
+	switch a := arr.(type) {
+	case *array.String:
+		return strings.Clone(a.Value(i)), nil
+	case *array.LargeString:
+		return strings.Clone(a.Value(i)), nil
+	case *array.StringView:
+		return strings.Clone(a.Value(i)), nil
+	case *array.Binary:
+		return bytes.Clone(a.Value(i)), nil
+	case *array.LargeBinary:
+		return bytes.Clone(a.Value(i)), nil
+	case *array.BinaryView:
+		return bytes.Clone(a.Value(i)), nil
+	case *array.FixedSizeBinary:
+		return bytes.Clone(a.Value(i)), nil
+	case *array.Date32:
+		return a.Value(i), nil
+	case *array.Date64:
+		return a.Value(i), nil
+	case *array.Time32:
+		return a.Value(i), nil
+	case *array.Time64:
+		return a.Value(i), nil
+	case *array.Duration:
+		return a.Value(i), nil
+	case *array.Float16:
+		return a.Value(i), nil
+	case *array.Decimal128:
+		return a.Value(i), nil
+	case *array.Decimal256:
+		return a.Value(i), nil
+	case *array.Null:
+		return nil, nil
 	}
-	return true
-}
-
-func keyValueEqual(a, b any) bool {
-	switch x := a.(type) {
-	case nil:
-		return b == nil
-	case []byte:
-		y, ok := b.([]byte)
-		return ok && bytes.Equal(x, y)
-	case float64:
-		y, ok := b.(float64)
-		return ok && (x == y || (math.IsNaN(x) && math.IsNaN(y)))
-	case float32:
-		y, ok := b.(float32)
-		return ok && (x == y || (x != x && y != y))
-	}
-	return a == b
+	return readArrayScalar(arr, i)
 }

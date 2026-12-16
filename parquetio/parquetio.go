@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/bits"
 	"os"
@@ -225,6 +226,44 @@ type WriteOptions struct {
 	// filter on min/max stats; leave at 0 for archive/bulk-load files
 	// where read patterns are full-scan.
 	RowGroupRows int64
+
+	// RequiredColumns names columns to write as REQUIRED (non-nullable)
+	// even when the frame's field is nullable — typical for a column
+	// read from an all-optional source whose nulls have since been
+	// filtered or filled, going to a table that declares it required.
+	// Applies to Write, Writer and Sink (whose batches are otherwise
+	// all optional). A null in one of these columns is an error
+	// (gobi.ErrNullInRequired) before anything of that frame is
+	// written; an unknown name is gobi.ErrColumnNotFound. Columns
+	// whose field is already non-nullable are written REQUIRED
+	// without being listed.
+	RequiredColumns []string
+
+	// DictionaryColumns turns dictionary encoding on or off per
+	// column, overriding the file default (on, or off under
+	// DisableDictionary). Dictionary encoding pays for repeated
+	// values; for a mostly-distinct column (ids, hashes, raw
+	// coordinates, timestamps) it costs encode time and bytes until
+	// the writer abandons the dictionary, so turn it off there:
+	//
+	//	DictionaryColumns: map[string]bool{"device_id": false, "ts": false}
+	//
+	// Don't rely on arrow-go to drop an unhelpful dictionary by
+	// itself: v18.7 checks every column when its first page is cut,
+	// but from v18.8 that check only runs for columns written without
+	// compression, so with a codec a mostly-distinct column keeps its
+	// dictionary unless it is turned off here.
+	//
+	// A key is a top-level column name (for a nested column, every
+	// leaf under it) or a leaf's dotted Parquet path
+	// ("tags.list.element"). The generated bbox covering columns can
+	// be named too. A key that matches no column is an error.
+	// Columns with dictionary off are PLAIN-encoded.
+	DictionaryColumns map[string]bool
+
+	// DisableDictionary turns dictionary encoding off for every
+	// column not enabled in DictionaryColumns.
+	DisableDictionary bool
 
 	// BloomFilterColumns names columns that should have a bloom
 	// filter attached to each row group. High-cardinality equality-
@@ -742,27 +781,93 @@ func exprContainsString(e gobi.Expr, target string) bool {
 // Row groups stream in batches, split across ScanWorkers workers.
 // Bloom filters are not consulted yet.
 func ScanFile(path string, opts *ReadOptions) *gobi.LazyFrame {
+	return scan(fileSource(path), opts)
+}
+
+// ScanReader is ScanFile over a Parquet payload behind an io.ReaderAt
+// of known size — bytes already in memory (bytes.NewReader), or a
+// ranged remote object — with the same projection and predicate
+// pushdown and parallel row-group streaming. Nothing but the footer is
+// read until Collect.
+//
+// r is read whenever a plan built on the LazyFrame runs, so it must
+// stay valid and unchanged until then, and the caller keeps ownership
+// (nothing closes it). Row groups are read from several goroutines at
+// once: that needs concurrent ReadAt calls, which io.ReaderAt's
+// contract allows and *bytes.Reader and *os.File support. For a reader
+// that doesn't, set ReadOptions.ScanWorkers to 1.
+func ScanReader(r io.ReaderAt, size int64, opts *ReadOptions) *gobi.LazyFrame {
+	return scan(readerSource(r, size), opts)
+}
+
+// scanSource is where a lazy scan reads from: a path or an
+// io.ReaderAt. Each func takes the ReadOptions of the moment, since
+// pushdown rewrites them.
+type scanSource struct {
+	// name identifies the source in Explain output.
+	name      string
+	schema    func(*ReadOptions) (*arrow.Schema, error)
+	read      func(*ReadOptions) (*gobi.Frame, error)
+	chunks    func(*ReadOptions, func(*gobi.Frame) error) error
+	rowGroups func(*ReadOptions) (n int, ok bool)
+}
+
+func fileSource(path string) scanSource {
+	return scanSource{
+		name:   strconv.Quote(path),
+		schema: func(o *ReadOptions) (*arrow.Schema, error) { return ReadSchema(path, o) },
+		read:   func(o *ReadOptions) (*gobi.Frame, error) { return ReadFile(path, o) },
+		chunks: func(o *ReadOptions, cb func(*gobi.Frame) error) error {
+			return ReadFileChunksFunc(path, o, cb)
+		},
+		rowGroups: func(o *ReadOptions) (int, bool) { return countRowGroups(path, o) },
+	}
+}
+
+func readerSource(r io.ReaderAt, size int64) scanSource {
+	return scanSource{
+		name:   fmt.Sprintf("<reader, %d bytes>", size),
+		schema: func(o *ReadOptions) (*arrow.Schema, error) { return ReadSchemaReader(r, size, o) },
+		read:   func(o *ReadOptions) (*gobi.Frame, error) { return ReadReader(r, size, o) },
+		chunks: func(o *ReadOptions, cb func(*gobi.Frame) error) error {
+			return ReadReaderChunksFunc(r, size, o, cb)
+		},
+		rowGroups: func(o *ReadOptions) (int, bool) {
+			if o != nil && o.Metadata != nil {
+				return o.Metadata.NumRowGroups(), true
+			}
+			md, err := ReadMetadata(r, size)
+			if err != nil {
+				return 0, false
+			}
+			return md.NumRowGroups(), true
+		},
+	}
+}
+
+// scan builds the lazy scan node shared by ScanFile and ScanReader.
+func scan(src scanSource, opts *ReadOptions) *gobi.LazyFrame {
 	// Try to read the schema eagerly. If that fails, the read
 	// closure below will surface the same error at Collect time.
-	sch, schemaErr := ReadSchema(path, opts)
+	sch, schemaErr := src.schema(opts)
 
-	label := buildScanLabel(path, opts)
+	label := buildScanLabel(src.name, opts)
 
 	node := gobi.NewScanNode(label, sch, func() (*gobi.Frame, error) {
 		if schemaErr != nil {
 			return nil, schemaErr
 		}
-		return ReadFile(path, opts)
+		return src.read(opts)
 	}, gobi.WithColumnProjection(func(cols []string) gobi.LogicalPlan {
 		// Called by the optimizer's projection-pushdown rule. If
 		// the caller already restricted columns explicitly, keep
 		// their choice — the optimizer's set is derived from what
 		// the plan actually uses, but user intent wins.
 		//
-		// If no user projection is set, produce a new ScanFile
-		// with ReadOptions.Columns = cols. The recursive ScanFile
-		// terminates because the new node has cols set, so the
-		// next optimizer pass won't project it again.
+		// If no user projection is set, produce a new scan with
+		// ReadOptions.Columns = cols. The recursion terminates
+		// because the new node has cols set, so the next optimizer
+		// pass won't project it again.
 		if len(opts.readColumns()) > 0 {
 			return nil // treated as "no change" by ProjectColumns caller
 		}
@@ -771,12 +876,12 @@ func ScanFile(path string, opts *ReadOptions) *gobi.LazyFrame {
 			newOpts = *opts
 		}
 		newOpts.Columns = cols
-		return ScanFile(path, &newOpts).Plan()
+		return scan(src, &newOpts).Plan()
 	}), gobi.WithStreamRead(func(cb func(*gobi.Frame) error) error {
 		if schemaErr != nil {
 			return schemaErr
 		}
-		return ReadFileChunksFunc(path, opts, cb)
+		return src.chunks(opts, cb)
 	}), gobi.WithParallelStreamReads(func() []func(cb func(*gobi.Frame) error) error {
 		// Only produce a parallel plan if we actually have >1
 		// worker's worth of work to do. otherwise nil signals
@@ -784,7 +889,7 @@ func ScanFile(path string, opts *ReadOptions) *gobi.LazyFrame {
 		if schemaErr != nil {
 			return nil
 		}
-		return partitionRowGroups(path, opts)
+		return partitionSourceRowGroups(src, opts)
 	}), gobi.WithPredicatePushdown(func(pred gobi.Expr) gobi.LogicalPlan {
 		// Called by the optimizer's PushPredicateToScan rule.
 		// Layered atop any existing predicate via AND — a caller-
@@ -808,28 +913,29 @@ func ScanFile(path string, opts *ReadOptions) *gobi.LazyFrame {
 		} else {
 			newOpts.Predicate = newOpts.Predicate.And(pred)
 		}
-		return ScanFile(path, &newOpts).Plan()
+		return scan(src, &newOpts).Plan()
 	}))
 	return gobi.NewLazyFrame(node)
 }
 
 // buildScanLabel produces the human-readable Scan[parquet](...) label
-// used in Explain output. Includes column projection and predicate
+// used in Explain output, for a source already formatted for display
+// (a quoted path, or a reader description). Includes column projection and predicate
 // pushdown state so it's obvious from Explain what the scan sees.
-func buildScanLabel(path string, opts *ReadOptions) string {
-	label := fmt.Sprintf("Scan[parquet](%q)", path)
+func buildScanLabel(source string, opts *ReadOptions) string {
+	label := fmt.Sprintf("Scan[parquet](%s)", source)
 	if opts == nil {
 		return label
 	}
 	if len(opts.Columns) > 0 && opts.Predicate.Node() != nil {
-		return fmt.Sprintf("Scan[parquet](%q, cols=%v, pred=%s)",
-			path, opts.Columns, opts.Predicate)
+		return fmt.Sprintf("Scan[parquet](%s, cols=%v, pred=%s)",
+			source, opts.Columns, opts.Predicate)
 	}
 	if len(opts.Columns) > 0 {
-		return fmt.Sprintf("Scan[parquet](%q, cols=%v)", path, opts.Columns)
+		return fmt.Sprintf("Scan[parquet](%s, cols=%v)", source, opts.Columns)
 	}
 	if opts.Predicate.Node() != nil {
-		return fmt.Sprintf("Scan[parquet](%q, pred=%s)", path, opts.Predicate)
+		return fmt.Sprintf("Scan[parquet](%s, pred=%s)", source, opts.Predicate)
 	}
 	return label
 }
@@ -1120,6 +1226,9 @@ func writerProperties(opts *WriteOptions) ([]parquet.WriterProperty, []pqarrow.W
 	if opts.RowGroupRows > 0 {
 		writerProps = append(writerProps, parquet.WithMaxRowGroupLength(opts.RowGroupRows))
 	}
+	if opts.DisableDictionary {
+		writerProps = append(writerProps, parquet.WithDictionaryDefault(false))
+	}
 	writerProps = append(writerProps, bloomProps...)
 
 	arrowProps := []pqarrow.WriterOption{pqarrow.WithStoreSchema()}
@@ -1136,6 +1245,66 @@ func writerProperties(opts *WriteOptions) ([]parquet.WriterProperty, []pqarrow.W
 			pqarrow.WithTruncatedTimestamps(opts.AllowTruncatedTimestamps))
 	}
 	return writerProps, arrowProps, nil
+}
+
+// applyRequired returns f with opts.RequiredColumns marked required
+// (see gobi.Frame.WithRequired), holding its own references: release
+// it. With no RequiredColumns it is f itself, retained.
+func applyRequired(f *gobi.Frame, opts *WriteOptions) (*gobi.Frame, error) {
+	if len(opts.RequiredColumns) == 0 {
+		f.Retain()
+		return f, nil
+	}
+	out, err := f.WithRequired(opts.RequiredColumns...)
+	if err != nil {
+		return nil, fmt.Errorf("parquetio: RequiredColumns: %w", err)
+	}
+	return out, nil
+}
+
+// requiredSchema is schema with the named columns non-nullable.
+func requiredSchema(schema *arrow.Schema, cols []string) (*arrow.Schema, error) {
+	if len(cols) == 0 {
+		return schema, nil
+	}
+	fields := slices.Clone(schema.Fields())
+	for _, c := range cols {
+		idx := schema.FieldIndices(c)
+		if len(idx) == 0 {
+			return nil, fmt.Errorf("parquetio: RequiredColumns: %w: %q", gobi.ErrColumnNotFound, c)
+		}
+		fields[idx[0]].Nullable = false
+	}
+	return arrow.NewSchemaWithEndian(fields, schemaMetadataPtr(schema), schema.Endianness()), nil
+}
+
+// dictionaryProps turns opts.DictionaryColumns into per-leaf writer
+// properties for a file with the given on-disk Arrow schema. A key
+// names a top-level column (every leaf under it) or one leaf's dotted
+// Parquet path.
+func dictionaryProps(onDisk *arrow.Schema, opts *WriteOptions) ([]parquet.WriterProperty, error) {
+	if len(opts.DictionaryColumns) == 0 {
+		return nil, nil
+	}
+	sc, err := pqarrow.ToParquet(onDisk, nil, pqarrow.DefaultWriterProps())
+	if err != nil {
+		return nil, fmt.Errorf("parquetio: DictionaryColumns: %w", err)
+	}
+	var props []parquet.WriterProperty
+	for _, key := range slices.Sorted(maps.Keys(opts.DictionaryColumns)) {
+		matched := false
+		for i := range sc.NumColumns() {
+			path := sc.Column(i).ColumnPath()
+			if path[0] == key || sc.Column(i).Path() == key {
+				props = append(props, parquet.WithDictionaryPath(path, opts.DictionaryColumns[key]))
+				matched = true
+			}
+		}
+		if !matched {
+			return nil, fmt.Errorf("parquetio: DictionaryColumns[%q]: %w", key, gobi.ErrColumnNotFound)
+		}
+	}
+	return props, nil
 }
 
 type writeOnly struct{ w io.Writer }
@@ -1157,6 +1326,10 @@ func Write(f *gobi.Frame, w io.Writer, opts *WriteOptions) error {
 	if err := validateGeoOptions(f.Schema(), opts); err != nil {
 		return err
 	}
+	if f, err = applyRequired(f, opts); err != nil {
+		return err
+	}
+	defer f.Release()
 	// HilbertSort with generated covering columns takes the fused path:
 	// sort + bbox augmentation share one WKB parse. Declared Coverings
 	// (or SkipBboxCovering) sort first, then augment what's left to
@@ -1183,6 +1356,11 @@ func Write(f *gobi.Frame, w io.Writer, opts *WriteOptions) error {
 	}
 	defer augmented.Release()
 
+	dictProps, err := dictionaryProps(augmented.Schema(), opts)
+	if err != nil {
+		return err
+	}
+	writerProps = append(writerProps, dictProps...)
 	writer, err := pqarrow.NewFileWriter(
 		writerSchema(augmented.Schema(), footerKeys(meta != nil, opts)),
 		writeOnly{w: w},

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"math/rand/v2"
 	"os"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -11,24 +13,46 @@ import (
 	"github.com/zoobst/gobi"
 )
 
-// SinkFile streams lf's result into a new Parquet file at path, batch
-// by batch, without collecting it into one Frame (Polars'
-// sink_parquet). See Sink. If anything fails, the partial file is
-// removed.
+// SinkFile streams lf's result into a Parquet file at path, batch by
+// batch, without collecting it into one Frame (Polars' sink_parquet).
+// See Sink.
+//
+// The rows go to a temporary file beside path, which replaces path
+// only once the sink has finished and closed: a failed plan leaves
+// path as it was (and no partial file), and a plan may read the file
+// it is replacing — ScanFile(p)…SinkFile(p) rewrites p in place.
 func SinkFile(lf *gobi.LazyFrame, path string, opts *WriteOptions) (*FileStats, error) {
-	out, err := os.Create(path)
+	tmp, err := createTempBeside(path)
 	if err != nil {
 		return nil, err
 	}
-	stats, err := Sink(lf, out, opts)
-	if cerr := out.Close(); err == nil {
+	stats, err := Sink(lf, tmp, opts)
+	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
 	if err != nil {
-		_ = os.Remove(path)
+		_ = os.Remove(tmp.Name())
 		return nil, err
 	}
 	return stats, nil
+}
+
+// createTempBeside creates a new file next to path (same directory, so
+// the final rename stays on one filesystem) with the permissions
+// os.Create would give path.
+func createTempBeside(path string) (*os.File, error) {
+	for range 100 {
+		name := fmt.Sprintf("%s.%08x.tmp", path, rand.Uint32())
+		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return f, err
+	}
+	return nil, fmt.Errorf("parquetio: SinkFile: no free temporary name beside %s", path)
 }
 
 // Sink streams lf's result into w as one Parquet file: it runs the
@@ -43,8 +67,10 @@ func SinkFile(lf *gobi.LazyFrame, path string, opts *WriteOptions) (*FileStats, 
 // RowGroupRows rows; batches don't start new ones. For one row group
 // per key, build the file with NewWriter and EndRowGroup instead.
 //
-// The file's schema is the first batch's, with every field nullable.
-// Later batches must carry the same column names, types and field
+// The file's schema is the first batch's, with every field nullable
+// (a lazy plan computes its columns as nullable) except those named in
+// WriteOptions.RequiredColumns, which are written REQUIRED and may
+// hold no nulls. Later batches must carry the same column names, types and field
 // metadata — a geometry column whose CRS changes mid-stream is an
 // error, not a file labeled with the first batch's CRS. A plan that
 // yields no rows writes an empty file with lf.Schema().
@@ -104,14 +130,21 @@ func unwrapAbort(err error) error {
 }
 
 // nullableSchema is s with every field nullable: a batch with no nulls
-// may come back non-nullable while a later one has nulls.
+// may come back non-nullable while a later one has nulls. Schema-level
+// metadata is kept — as with Write, it reaches the footer, minus the
+// keys the writer owns or drops (writerSchema).
 func nullableSchema(s *arrow.Schema) *arrow.Schema {
 	fields := make([]arrow.Field, s.NumFields())
 	for i, f := range s.Fields() {
 		f.Nullable = true
 		fields[i] = f
 	}
-	return arrow.NewSchema(fields, nil)
+	var md *arrow.Metadata
+	if s.HasMetadata() {
+		m := s.Metadata()
+		md = &m
+	}
+	return arrow.NewSchemaWithEndian(fields, md, s.Endianness())
 }
 
 // conformFrame relabels f with schema's fields when names, types and

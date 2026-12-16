@@ -86,6 +86,12 @@ func NewWriter(w io.Writer, schema *arrow.Schema, opts *WriteOptions) (*Writer, 
 	if err := validateGeoOptions(schema, opts); err != nil {
 		return nil, err
 	}
+	// RequiredColumns: the Writer's schema — what every frame must
+	// match once its own RequiredColumns are applied — has them
+	// non-nullable.
+	if schema, err = requiredSchema(schema, opts.RequiredColumns); err != nil {
+		return nil, err
+	}
 	// Derive the on-disk schema and the starting "geo" metadata by
 	// running the same preparation Write uses on an empty frame, so the
 	// covering column layout can't drift from Write's.
@@ -100,6 +106,11 @@ func NewWriter(w io.Writer, schema *arrow.Schema, opts *WriteOptions) (*Writer, 
 	}
 	outSchema := aug.Schema()
 	aug.Release()
+	dictProps, err := dictionaryProps(outSchema, opts)
+	if err != nil {
+		return nil, err
+	}
+	writerProps = append(writerProps, dictProps...)
 
 	cw := &countingWriter{w: w}
 	fw, err := pqarrow.NewFileWriter(
@@ -115,8 +126,10 @@ func NewWriter(w io.Writer, schema *arrow.Schema, opts *WriteOptions) (*Writer, 
 }
 
 // Write appends f's rows to the current row group. f's schema must
-// match the Writer's (same fields, types and field metadata; schema-
-// level metadata is ignored). Zero-row frames are a no-op. The Writer
+// match the Writer's (same fields, types, nullability and field
+// metadata; schema-level metadata is ignored). Columns named in
+// WriteOptions.RequiredColumns are the exception on nullability: f
+// may carry them nullable, as long as they hold no nulls. Zero-row frames are a no-op. The Writer
 // doesn't retain f.
 func (w *Writer) Write(f *gobi.Frame) error {
 	if err := w.usable(); err != nil {
@@ -125,6 +138,14 @@ func (w *Writer) Write(f *gobi.Frame) error {
 	if f == nil {
 		return fmt.Errorf("parquetio: Writer.Write: nil frame")
 	}
+	// Applied before the schema check, so a frame may carry the
+	// required columns as nullable or not. A null in one rejects the
+	// frame without poisoning the writer: nothing of it is buffered.
+	f, err := applyRequired(f, w.opts)
+	if err != nil {
+		return fmt.Errorf("parquetio: Writer.Write: %w", err)
+	}
+	defer f.Release()
 	if !f.Schema().Equal(w.schema) {
 		return fmt.Errorf("parquetio: Writer.Write: frame schema does not match the writer's\nframe:  %s\nwriter: %s",
 			f.Schema(), w.schema)

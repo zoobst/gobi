@@ -19,6 +19,43 @@ introduce breaking changes; check this file when upgrading.
 
   Strings still go through `StrToTime` / `StrToDate`, and the error
   says so.
+- **Required (non-nullable) columns.** A column read from an
+  all-optional source stays nullable after its nulls are filtered or
+  filled. There are now two ways to mark it required:
+  - **`Frame.WithRequired(cols...)`** returns the frame with those
+    fields non-nullable, sharing its buffers.
+    - **Errors:** a null in one of them returns the new
+      `ErrNullInRequired`; a dictionary index pointing at a null entry
+      counts as a null.
+    - **Persistence:** eager operations keep the mark. Lazy plans
+      compute every column as nullable.
+  - **`parquetio.WriteOptions.RequiredColumns`** writes the named
+    columns as REQUIRED from `Write`, `Writer` and `Sink`, whatever the
+    frame's nullability.
+    - **`Sink`:** its batches are otherwise all optional, so this is
+      how a sink writes required columns.
+    - **`Writer`:** it accepts frames that carry those columns
+      nullable. A frame with a null in one is rejected without ending
+      the file.
+- **Per-column dictionary control:
+  `WriteOptions.DictionaryColumns` and `DisableDictionary`.**
+  - **Keys:** `DictionaryColumns` maps a column to on or off. A key is
+    a top-level name (covering every leaf of a nested column), a dotted
+    leaf path, or a generated bbox covering column. An unknown key is
+    an error. `DisableDictionary` turns the file default off.
+  - **Why it matters:** from arrow-go v18.8, a compressed
+    mostly-distinct column keeps its dictionary unless told otherwise.
+    Measured on arrow-go v18.9, on 1M rows with four mostly-distinct
+    columns and zstd, turning those columns off took the write from
+    292 ms to 118 ms and the file from 27.7 to 23.2 bytes per row.
+  - **On gobi's current arrow-go (v18.7):** it drops such dictionaries
+    itself, so the option changes little there.
+- **`parquetio.ScanReader(r io.ReaderAt, size, opts)`** is `ScanFile`
+  over bytes in memory or any `io.ReaderAt`. It has the same projection
+  and predicate pushdown and the same parallel row-group streaming.
+  The reader must stay valid until the plan is collected. Set
+  `ScanWorkers: 1` for a reader that can't take concurrent `ReadAt`
+  calls.
 - **`Frame.Slice(offset, length)`** returns a zero-copy range of rows.
   The length is clamped at the end; an out-of-range offset returns
   `ErrRowOutOfRange`.
@@ -28,6 +65,12 @@ introduce breaking changes; check this file when upgrading.
   - **Order:** partitions come in ascending key order, with nulls last
     and NaN keys grouped together. Rows keep their order within a
     partition.
+  - **Key types:** any type `SortBy` accepts, including dates, times,
+    durations, decimals, Float16 and dictionaries. Rows share a
+    partition exactly when `SortBy`'s comparison ties them.
+  - **Key values:** `Keys` holds Go values that own their memory, with
+    nil for a null. Temporal and decimal keys use Arrow's value types,
+    such as `arrow.Date32`.
   - **Cost:** one sort of the frame, then zero-copy slices, so
     splitting costs one copy of the frame, not one per partition.
   - **Use with parquetio:** hand the partitions to `WriteFile` for one
@@ -41,19 +84,34 @@ introduce breaking changes; check this file when upgrading.
     input first.
   - **Errors:** an error from `fn` comes back wrapped in the new
     `ErrChunksAborted`.
+  - **Cancellation:** a canceled context returns its error even when
+    the plan had just finished, such as a satisfied `Limit`.
 - **`parquetio.Sink(lf, w, opts)` / `SinkFile(lf, path, opts)`** stream
   a plan into a Parquet file through a `Writer`, without collecting it,
   like Polars' `sink_parquet`.
   - **Schema:** the file's schema is the first batch's, with every
-    field nullable. Later batches must match its names, types and field
+    field nullable except those in `RequiredColumns`. Later batches must match its names, types and field
     metadata, so a CRS that changes mid-stream is an error.
+  - **Footer metadata:** schema-level metadata, such as a custom footer
+    entry read from the source, reaches the new footer as it does with
+    `WriteFile`.
   - **Empty results:** a plan with no rows writes an empty file with
     the plan's schema.
   - **Not supported:** `HilbertSort`, which needs every row at once.
-  - **Failures:** `SinkFile` removes its partial file.
+  - **Atomic replace:** `SinkFile` writes to a temporary file beside
+    the destination and renames it into place once the sink has closed.
+    - A failed plan leaves an existing destination untouched, with no
+      partial or temporary file.
+    - A plan may read the file it replaces:
+      `ScanFile(p)…SinkFile(p)` rewrites `p` in place.
 
 ### Fixed
 
+- **`SortBy` treats every dictionary null as the same null.** A null
+  index and a valid index pointing at a null dictionary entry used to
+  sort as different values. With a second sort key, rows with the same
+  (null) first key were not ordered together. They now tie, sort last,
+  and fall through to the next key.
 - **`ScanFile` keeps the file's column order.** Projection pushdown
   asked the scan for its columns in alphabetical order. A plain
   `ScanFile(path).Collect()`, or one with only `Filter` / `WithColumn`

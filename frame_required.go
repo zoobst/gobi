@@ -1,0 +1,84 @@
+package gobi
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+)
+
+// ErrNullInRequired: a column asked to be required (non-nullable)
+// holds a null.
+var ErrNullInRequired = errors.New("gobi: null in a required column")
+
+// WithRequired returns f with the named columns marked required: their
+// fields become non-nullable, which Parquet writes as REQUIRED. Use it
+// when a column read from an all-optional source has had its nulls
+// filtered or filled, and the file or table it goes to declares the
+// column required.
+//
+// Each named column must hold no nulls (ErrNullInRequired otherwise —
+// a dictionary index pointing at a null entry counts) and must exist
+// (ErrColumnNotFound). A column already required is left as it is.
+// Buffers are shared with f, not copied; release the result
+// independently of f.
+//
+// Eager operations keep the mark (Filter, Take, Slice, SortBy,
+// SelectCols, WithColumn of other columns). Lazy plans compute every
+// column as nullable, so apply WithRequired after Collect — or, when
+// writing Parquet, name the columns in
+// parquetio.WriteOptions.RequiredColumns instead, which also covers
+// parquetio.Sink.
+func (f *Frame) WithRequired(cols ...string) (*Frame, error) {
+	want := make(map[string]bool, len(cols))
+	for _, c := range cols {
+		if _, err := f.Column(c); err != nil {
+			return nil, err
+		}
+		want[c] = true
+	}
+	fields := make([]arrow.Field, len(f.series))
+	series := make([]Series, len(f.series))
+	for i, s := range f.series {
+		field := s.field
+		field.Name = s.name
+		if want[s.name] && field.Nullable {
+			if row, ok := firstNull(s); ok {
+				return nil, fmt.Errorf("%w: column %q, row %d", ErrNullInRequired, s.name, row)
+			}
+			field.Nullable = false
+		}
+		fields[i] = field
+	}
+	for i, s := range f.series {
+		series[i] = NewSeries(arrow.NewColumn(fields[i], s.col.Data()))
+	}
+	return &Frame{
+		schema:        arrow.NewSchemaWithEndian(fields, schemaMetadataPtr(f.schema), f.schema.Endianness()),
+		series:        series,
+		partitionMeta: f.partitionMeta,
+	}, nil
+}
+
+// firstNull returns the row of s's first null, resolving dictionaries
+// so an index that points at a null entry counts.
+func firstNull(s Series) (row int, ok bool) {
+	for _, chunk := range s.col.Data().Chunks() {
+		deep := false
+		if d, isDict := chunk.(*array.Dictionary); isDict {
+			deep = d.Dictionary().NullN() > 0 || d.Dictionary().DataType().ID() == arrow.DICTIONARY
+		}
+		if chunk.NullN() == 0 && !deep {
+			row += chunk.Len()
+			continue
+		}
+		for i := range chunk.Len() {
+			if isNullArr(chunk, i) {
+				return row + i, true
+			}
+		}
+		row += chunk.Len()
+	}
+	return 0, false
+}

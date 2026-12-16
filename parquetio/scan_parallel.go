@@ -32,7 +32,7 @@ func countRowGroups(path string, opts *ReadOptions) (int, bool) {
 
 // partitionRowGroups peeks at path's row-group count and splits it
 // into `workers` contiguous ranges. Each range gets its own read
-// closure that runs ReadFileChunksFunc restricted to that range
+// closure that runs the source's chunked read restricted to that range
 // via ReadOptions.RowGroups.
 //
 // Returns nil when parallel scan doesn't apply: file can't be
@@ -45,7 +45,12 @@ func countRowGroups(path string, opts *ReadOptions) (int, bool) {
 //	opts.ScanWorkers == 1 → nil (caller falls back to serial WithStreamRead)
 //	opts.ScanWorkers >= 2 → min(opts.ScanWorkers, NumRowGroups)
 func partitionRowGroups(path string, opts *ReadOptions) []func(cb func(*gobi.Frame) error) error {
-	numRG, ok := countRowGroups(path, opts)
+	return partitionSourceRowGroups(fileSource(path), opts)
+}
+
+// partitionSourceRowGroups is partitionRowGroups for any scan source.
+func partitionSourceRowGroups(src scanSource, opts *ReadOptions) []func(cb func(*gobi.Frame) error) error {
+	numRG, ok := src.rowGroups(opts)
 	if !ok {
 		return nil
 	}
@@ -82,7 +87,7 @@ func partitionRowGroups(path string, opts *ReadOptions) []func(cb func(*gobi.Fra
 			// Streaming aggregate/filter/project downstream doesn't
 			// care about batch order across workers — no need to
 			// preserve it here.
-			return ReadFileChunksFunc(path, &workerOpts, cb)
+			return src.chunks(&workerOpts, cb)
 		}
 		start = end
 	}

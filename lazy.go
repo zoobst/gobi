@@ -366,6 +366,12 @@ func (lf *LazyFrame) CollectChunksFuncContext(ctx context.Context, fn func(*Fram
 	defer op.Close()
 	meta := plan.PartitionMetadata()
 	for {
+		// Checked here as well as inside the operators: one that is
+		// already exhausted (a satisfied Limit) reports EOF without
+		// looking at ctx, and a canceled run must not read as success.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		batch, err := op.Next(ctx)
 		if err == io.EOF {
 			return nil

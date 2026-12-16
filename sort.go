@@ -352,14 +352,21 @@ func arrayComparator(arr arrow.Array, descending bool) (rowComparator, error) {
 	case *array.Decimal256:
 		return byIndex(a, func(i, j int) int { return a.Value(i).Cmp(a.Value(j)) }, descending), nil
 	case *array.Dictionary:
-		// Compare the dictionary entries the indices point at. The inner
-		// comparator applies direction and puts null entries last.
+		// Compare the dictionary entries the indices point at. A null
+		// is a null however it is encoded: a null index and a valid
+		// index pointing at a null entry tie (and sort last), so later
+		// keys order them and PartitionBy groups them together.
 		inner, err := arrayComparator(a.Dictionary(), descending)
 		if err != nil {
 			return nil, err
 		}
+		dict := a.Dictionary()
+		isNull := a.IsNull
+		if dict.NullN() > 0 || dict.DataType().ID() == arrow.DICTIONARY {
+			isNull = func(i int) bool { return isNullArr(a, i) }
+		}
 		return func(i, j int) int {
-			ni, nj := a.IsNull(i), a.IsNull(j)
+			ni, nj := isNull(i), isNull(j)
 			if ni || nj {
 				return nullAwareCompare(ni, nj, 0, descending)
 			}

@@ -2,6 +2,7 @@ package gobi
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"math"
 	"slices"
@@ -246,5 +247,144 @@ func TestCollectChunksFunc(t *testing.T) {
 	cancel()
 	if err := lf.CollectChunksFuncContext(ctx, func(*Frame) error { return nil }); !errors.Is(err, context.Canceled) {
 		t.Errorf("canceled: err = %v", err)
+	}
+}
+
+// TestPartitionBy_EverySortableType — every key type SortBy accepts
+// partitions too: two distinct values (one repeated) and a null give
+// three partitions, with a non-nil key for each value.
+func TestPartitionBy_EverySortableType(t *testing.T) {
+	pool := memory.DefaultAllocator
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	for _, tc := range []struct {
+		dt   arrow.DataType
+		a, b string // JSON literals, a < b
+	}{
+		{arrow.PrimitiveTypes.Int8, "1", "2"},
+		{arrow.PrimitiveTypes.Int16, "1", "2"},
+		{arrow.PrimitiveTypes.Int32, "1", "2"},
+		{arrow.PrimitiveTypes.Int64, "1", "2"},
+		{arrow.PrimitiveTypes.Uint8, "1", "2"},
+		{arrow.PrimitiveTypes.Uint16, "1", "2"},
+		{arrow.PrimitiveTypes.Uint32, "1", "2"},
+		{arrow.PrimitiveTypes.Uint64, "1", "2"},
+		{arrow.PrimitiveTypes.Float32, "1.5", "2.5"},
+		{arrow.PrimitiveTypes.Float64, "1.5", "2.5"},
+		{arrow.FixedWidthTypes.Float16, "1.5", "2.5"},
+		{arrow.FixedWidthTypes.Boolean, "false", "true"},
+		{arrow.BinaryTypes.String, `"a"`, `"b"`},
+		{arrow.BinaryTypes.LargeString, `"a"`, `"b"`},
+		{arrow.BinaryTypes.StringView, `"a"`, `"b"`},
+		{arrow.BinaryTypes.Binary, `"` + b64("a") + `"`, `"` + b64("b") + `"`},
+		{arrow.BinaryTypes.LargeBinary, `"` + b64("a") + `"`, `"` + b64("b") + `"`},
+		{arrow.BinaryTypes.BinaryView, `"` + b64("a") + `"`, `"` + b64("b") + `"`},
+		{&arrow.FixedSizeBinaryType{ByteWidth: 1}, `"` + b64("a") + `"`, `"` + b64("b") + `"`},
+		{arrow.FixedWidthTypes.Date32, `"2024-01-01"`, `"2024-01-02"`},
+		{arrow.FixedWidthTypes.Date64, `"2024-01-01"`, `"2024-01-02"`},
+		{arrow.FixedWidthTypes.Time32s, `"01:00:00"`, `"02:00:00"`},
+		{arrow.FixedWidthTypes.Time64us, `"01:00:00"`, `"02:00:00"`},
+		{arrow.FixedWidthTypes.Duration_ms, "1", "2"},
+		{&arrow.TimestampType{Unit: arrow.Second, TimeZone: "UTC"}, `"2024-01-01T00:00:00Z"`, `"2024-01-02T00:00:00Z"`},
+		{&arrow.Decimal128Type{Precision: 10, Scale: 2}, `"1.50"`, `"2.50"`},
+		{&arrow.Decimal256Type{Precision: 40, Scale: 2}, `"1.50"`, `"2.50"`},
+		{&arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int8, ValueType: arrow.BinaryTypes.String}, `"a"`, `"b"`},
+	} {
+		js := "[" + tc.b + "," + tc.a + ",null," + tc.b + "]"
+		arr, _, err := array.FromJSON(pool, tc.dt, strings.NewReader(js))
+		if err != nil {
+			t.Errorf("%s: build: %v", tc.dt, err)
+			continue
+		}
+		f := frameT(t, SeriesFromArray(arrow.Field{Name: "k", Type: tc.dt, Nullable: true}, arr), NewInt64Series("row", []int64{0, 1, 2, 3}, nil))
+		parts, err := f.PartitionBy("k")
+		if err != nil {
+			t.Errorf("%s: %v", tc.dt, err)
+			continue
+		}
+		var rows [][]int64
+		for _, p := range parts {
+			rows = append(rows, ints(t, p.Frame, "row"))
+			p.Frame.Release()
+		}
+		if len(parts) != 3 || parts[0].Keys[0] == nil || parts[1].Keys[0] == nil || parts[2].Keys[0] != nil ||
+			!slices.Equal(rows[0], []int64{1}) || !slices.Equal(rows[1], []int64{0, 3}) || !slices.Equal(rows[2], []int64{2}) {
+			t.Errorf("%s: partitions rows %v", tc.dt, rows)
+		}
+	}
+}
+
+// TestPartitionBy_DictionaryNullEncodings — a null dictionary index
+// and a valid index pointing at a null entry are the same key: with a
+// second key they must not come back as duplicate partitions.
+func TestPartitionBy_DictionaryNullEncodings(t *testing.T) {
+	pool := memory.DefaultAllocator
+	db := array.NewStringBuilder(pool)
+	db.Append("a")
+	db.AppendNull() // entry 1 is null
+	dict := db.NewArray()
+	db.Release()
+	ib := array.NewInt32Builder(pool)
+	// rows: entry-null, index-null, entry-null, index-null, "a"
+	ib.Append(1)
+	ib.AppendNull()
+	ib.Append(1)
+	ib.AppendNull()
+	ib.Append(0)
+	idx := ib.NewArray()
+	ib.Release()
+	dt := &arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int32, ValueType: arrow.BinaryTypes.String}
+	darr := array.NewDictionaryArray(dt, idx, dict)
+	idx.Release()
+	dict.Release()
+	f := frameT(t,
+		SeriesFromArray(arrow.Field{Name: "k", Type: dt, Nullable: true}, darr),
+		NewInt64Series("n", []int64{1, 1, 2, 2, 1}, nil),
+		NewInt64Series("row", []int64{0, 1, 2, 3, 4}, nil),
+	)
+	parts, err := f.PartitionBy("k", "n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[[2]any]bool{}
+	var rows [][]int64
+	for _, p := range parts {
+		key := [2]any{p.Keys[0], p.Keys[1]}
+		if seen[key] {
+			t.Errorf("duplicate partition for key %v", key)
+		}
+		seen[key] = true
+		rows = append(rows, ints(t, p.Frame, "row"))
+		p.Frame.Release()
+	}
+	want := [][]int64{{4}, {0, 1}, {2, 3}}
+	if len(rows) != 3 || !slices.Equal(rows[0], want[0]) || !slices.Equal(rows[1], want[1]) || !slices.Equal(rows[2], want[2]) {
+		t.Errorf("partitions %v, want %v", rows, want)
+	}
+
+	// SortBy agrees: both null encodings tie, so the second key orders them.
+	sorted, err := f.SortBy(SortKey{Column: "k"}, SortKey{Column: "n", Descending: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sorted.Release()
+	if got := ints(t, sorted, "row"); !slices.Equal(got, []int64{4, 2, 3, 0, 1}) {
+		t.Errorf("SortBy rows %v, want [4 2 3 0 1]", got)
+	}
+}
+
+// TestCollectChunksFuncContext_CancelAtEnd — canceling in the callback
+// on the last batch is still a cancellation, not success.
+func TestCollectChunksFuncContext_CancelAtEnd(t *testing.T) {
+	f := frameT(t, NewInt64Series("x", []int64{1, 2, 3}, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	err := f.Lazy().Limit(1).CollectChunksFuncContext(ctx, func(*Frame) error {
+		calls++
+		cancel()
+		return nil
+	})
+	if calls != 1 || !errors.Is(err, context.Canceled) {
+		t.Errorf("calls %d, err = %v; want 1 call and context.Canceled", calls, err)
 	}
 }
