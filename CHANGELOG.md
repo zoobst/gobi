@@ -67,6 +67,10 @@ introduce breaking changes; check this file when upgrading.
     appearance, not the Arrow dictionary as it was. Past arrow-go's
     1 MiB dictionary page limit, the rest of the row group is written
     as plain values, as for any column.
+  - **Maps with null rows:** entries owned by a null map row are dropped
+    before decoding. They are never written, and a dictionary key among
+    them may point at a null entry, which would otherwise make the
+    rebuilt map invalid.
   - **Ordered dictionaries are not decoded.** Re-encoding would
     re-order their categories while leaving them marked ordered. They
     are written as they are, order included, and stay one data page per

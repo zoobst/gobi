@@ -629,3 +629,107 @@ func TestWrite_NullUnderRequiredNestedField(t *testing.T) {
 		t.Errorf("nullable field read back as %s", got)
 	}
 }
+
+// maskedKeyMap is three rows of map<dictionary<string>, string>, the
+// middle one null. Each row owns one entry; the middle row's key is a
+// valid index pointing at a null dictionary entry when nullKey is set.
+func maskedKeyMap(t *testing.T, nullKey bool) *gobi.Frame {
+	t.Helper()
+	pool := memory.DefaultAllocator
+	catB := array.NewStringBuilder(pool)
+	defer catB.Release()
+	catB.Append("x")
+	if nullKey {
+		catB.AppendNull()
+	} else {
+		catB.Append("y")
+	}
+	cats := catB.NewArray()
+	defer cats.Release()
+	idxB := array.NewInt32Builder(pool)
+	defer idxB.Release()
+	idxB.AppendValues([]int32{0, 1, 0}, nil)
+	idx := idxB.NewArray()
+	defer idx.Release()
+	keys := array.NewDictionaryArray(dictStringType, idx, cats)
+	defer keys.Release()
+	items := strsArr(t, "a", "b", "c")
+	defer items.Release()
+	mt := arrow.MapOf(dictStringType, arrow.BinaryTypes.String)
+	entries := array.NewData(mt.Elem(), 3, []*memory.Buffer{nil}, []arrow.ArrayData{keys.Data(), items.Data()}, 0, 0)
+	defer entries.Release()
+	offsets := memory.NewBufferBytes(arrow.Int32Traits.CastToBytes([]int32{0, 1, 2, 3}))
+	valid := memory.NewBufferBytes([]byte{0b101})
+	data := array.NewData(mt, 3, []*memory.Buffer{valid, offsets}, []arrow.ArrayData{entries}, 1, 0)
+	defer data.Release()
+	return arraysFrame(t, []arrow.Field{{Name: "m", Type: mt, Nullable: true}}, []arrow.Array{array.MakeFromData(data)})
+}
+
+func strsArr(t *testing.T, vals ...string) arrow.Array {
+	t.Helper()
+	b := array.NewStringBuilder(memory.DefaultAllocator)
+	defer b.Release()
+	b.AppendValues(vals, nil)
+	return b.NewArray()
+}
+
+// TestWrite_MapNullRowOwningEntries — entries owned by a null map row
+// are never written, so a dictionary key among them that points at a
+// null entry is no error: decoding for the page options drops them
+// rather than rebuilding a map with a null key, which Arrow rejects.
+func TestWrite_MapNullRowOwningEntries(t *testing.T) {
+	for _, nullKey := range []bool{true, false} {
+		f := maskedKeyMap(t, nullKey)
+		if err := f.CheckRequired(); err != nil {
+			t.Fatalf("nullKey=%v: CheckRequired: %v", nullKey, err)
+		}
+		for _, opts := range []*parquetio.WriteOptions{{PageIndex: true}, {DataPageSize: 1 << 10}} {
+			name := fmt.Sprintf("nullKey=%v %+v", nullKey, *opts)
+			var data []byte
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("%s: Write panicked: %v", name, r)
+					}
+				}()
+				data = writeBytes(t, f, opts)
+			}()
+			back := readBytes(t, data)
+			tbl := back.Table()
+			got := fmt.Sprint(valueStrings(tbl.Column(0).Data()))
+			tbl.Release()
+			if got != `[[{"key":"x","value":"a"}] (null) [{"key":"x","value":"c"}]]` {
+				t.Errorf("%s: read back %s", name, got)
+			}
+
+			var buf bytes.Buffer
+			w, err := parquetio.NewWriter(&buf, f.Schema(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// One row at a time, so the null row is a slice of its own.
+			for i := range 3 {
+				row, err := f.Slice(i, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							t.Fatalf("%s: Writer.Write row %d panicked: %v", name, i, r)
+						}
+					}()
+					err = w.Write(row)
+				}()
+				row.Release()
+				if err != nil {
+					t.Fatalf("%s: Writer.Write row %d: %v", name, i, err)
+				}
+			}
+			if _, err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			sameValues(t, back, readBytes(t, buf.Bytes()))
+		}
+	}
+}

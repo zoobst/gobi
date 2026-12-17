@@ -7,10 +7,13 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/bitutil"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+
+	"github.com/zoobst/gobi"
 )
 
 // Arrow dictionary columns and data pages.
@@ -148,6 +151,18 @@ func denseArray(mem memory.Allocator, arr arrow.Array, to arrow.DataType) (arrow
 		// On an error (a type Concatenate can't rebuild) the whole
 		// child is decoded: more work, same result.
 	}
+	// A null map row may still own entries. They are never written,
+	// and the null checks skip them, so a dictionary key among them
+	// may point at a null entry; decoded, that is a null key, and
+	// Arrow refuses to build a map with one. Drop them first.
+	if m, ok := arr.(*array.Map); ok && ownsMaskedEntries(m) {
+		compacted, err := dropMaskedEntries(mem, m)
+		if err != nil {
+			return nil, err
+		}
+		defer compacted.Release()
+		arr = compacted
+	}
 	data := arr.Data()
 	var childTypes []arrow.DataType
 	switch t := to.(type) {
@@ -184,9 +199,82 @@ func denseArray(mem memory.Allocator, arr arrow.Array, to arrow.DataType) (arrow
 		children[i].Retain()
 		dense.Release()
 	}
+	if _, isMap := to.(*arrow.MapType); isMap {
+		// A key that decodes to null in a live row. CheckRequired
+		// rejects these before a frame gets here; this keeps a frame
+		// that bypassed it from panicking in Arrow's map validation.
+		if keys := children[0].Children()[0]; keys.NullN() > 0 {
+			return nil, fmt.Errorf("parquetio: decoding dictionary column: a map key resolves to null (%w)", gobi.ErrNullInRequired)
+		}
+	}
 	out := array.NewData(to, data.Len(), data.Buffers(), children, data.NullN(), data.Offset())
 	defer out.Release()
 	return array.MakeFromData(out), nil
+}
+
+// ownsMaskedEntries reports whether a null row of m has entries.
+func ownsMaskedEntries(m *array.Map) bool {
+	if m.NullN() == 0 {
+		return false
+	}
+	for i := range m.Len() {
+		if start, end := m.ValueOffsets(i); m.IsNull(i) && end > start {
+			return true
+		}
+	}
+	return false
+}
+
+// dropMaskedEntries is m with the entries of its null rows removed:
+// the same rows and validity, null rows empty, and the entries of the
+// valid rows (runs of consecutive valid rows are copied in one piece).
+func dropMaskedEntries(mem memory.Allocator, m *array.Map) (arrow.Array, error) {
+	n := m.Len()
+	offsets := make([]int32, n+1)
+	valid := make([]byte, bitutil.BytesForBits(int64(n)))
+	var runs []arrow.Array
+	defer func() {
+		for _, r := range runs {
+			r.Release()
+		}
+	}()
+	runStart, runEnd := int64(-1), int64(-1)
+	flush := func() {
+		if runEnd > runStart {
+			runs = append(runs, array.NewSlice(m.ListValues(), runStart, runEnd))
+		}
+		runStart, runEnd = -1, -1
+	}
+	for i := range n {
+		offsets[i+1] = offsets[i]
+		if m.IsNull(i) {
+			continue
+		}
+		bitutil.SetBit(valid, i)
+		start, end := m.ValueOffsets(i)
+		if runEnd != start {
+			flush()
+			runStart = start
+		}
+		runEnd = end
+		offsets[i+1] += int32(end - start)
+	}
+	flush()
+	var entries arrow.Array
+	if len(runs) == 0 {
+		entries = array.NewSlice(m.ListValues(), 0, 0)
+	} else {
+		var err error
+		if entries, err = array.Concatenate(runs, mem); err != nil {
+			return nil, fmt.Errorf("parquetio: decoding dictionary column: %w", err)
+		}
+	}
+	defer entries.Release()
+	data := array.NewData(m.DataType(), n,
+		[]*memory.Buffer{memory.NewBufferBytes(valid), memory.NewBufferBytes(arrow.Int32Traits.CastToBytes(offsets))},
+		[]arrow.ArrayData{entries.Data()}, m.NullN(), 0)
+	defer data.Release()
+	return array.MakeFromData(data), nil
 }
 
 // coversChildren reports whether a nested array uses all of its child
