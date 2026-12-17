@@ -376,3 +376,170 @@ func TestWrite_DictionaryNestingShapes(t *testing.T) {
 		}
 	}
 }
+
+// TestWrite_OrderedDictionaryKeepsItsOrder — an ordered dictionary's
+// category order is part of its meaning, and re-encoding would write
+// the categories in order of first appearance. Such a column is
+// written as it is, page options or not: same categories, same order,
+// still marked ordered, top-level or nested.
+func TestWrite_OrderedDictionaryKeepsItsOrder(t *testing.T) {
+	pool := memory.DefaultAllocator
+	ordered := &arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int8, ValueType: arrow.BinaryTypes.String, Ordered: true}
+	catB := array.NewStringBuilder(pool)
+	defer catB.Release()
+	catB.AppendValues([]string{"a", "b", "c"}, nil)
+	cats := catB.NewArray()
+	defer cats.Release()
+
+	const n = 30_000
+	idxB := array.NewInt8Builder(pool)
+	defer idxB.Release()
+	offB := array.NewInt32Builder(pool)
+	defer offB.Release()
+	for i := range n {
+		idxB.Append(int8(2 - i*3/n)) // rows run c, then b, then a
+		offB.Append(int32(i))
+	}
+	offB.Append(n)
+	idx := idxB.NewArray()
+	defer idx.Release()
+	offsets := offB.NewArray()
+	defer offsets.Release()
+	dict := array.NewDictionaryArray(ordered, idx, cats)
+	listData := array.NewData(arrow.ListOf(ordered), n, []*memory.Buffer{nil, offsets.Data().Buffers()[1]}, []arrow.ArrayData{dict.Data()}, 0, 0)
+	list := array.MakeFromData(listData)
+	listData.Release()
+	f := arraysFrame(t, []arrow.Field{
+		{Name: "level", Type: ordered},
+		{Name: "levels", Type: arrow.ListOf(ordered), Nullable: true},
+		{Name: "plain", Type: dictStringType},
+	}, []arrow.Array{dict, list, dictStrings(t, n)})
+
+	check := func(name string, data []byte) {
+		t.Helper()
+		back := readBytes(t, data)
+		sameValues(t, f, back)
+		tbl := back.Table()
+		defer tbl.Release()
+		for c, col := range []string{"level", "levels"} {
+			for _, chunk := range tbl.Column(c).Data().Chunks() {
+				if c == 1 {
+					chunk = chunk.(*array.List).ListValues()
+				}
+				d, ok := chunk.(*array.Dictionary)
+				if !ok {
+					t.Fatalf("%s: %s read back as %s", name, col, chunk.DataType())
+				}
+				if !d.DataType().(*arrow.DictionaryType).Ordered {
+					t.Errorf("%s: %s is no longer marked ordered", name, col)
+				}
+				if got := valueStrings(arrow.NewChunked(d.Dictionary().DataType(), []arrow.Array{d.Dictionary()})); fmt.Sprint(got) != "[a b c]" {
+					t.Errorf("%s: %s categories read back as %v, want [a b c]", name, col, got)
+				}
+			}
+		}
+	}
+	check("no page options", writeBytes(t, f, nil))
+	opts := &parquetio.WriteOptions{PageIndex: true, DataPageSize: 4 << 10, RowGroupRows: 12_000}
+	data := writeBytes(t, f, opts)
+	check("Write", data)
+	// The unordered dictionary beside them is still split into pages.
+	for _, ci := range readPageIndex(t, data)[0] {
+		if pages := len(checkOffsetIndex(t, 0, ci)) - 1; ci.column == "plain" && pages < 4 {
+			t.Errorf("plain: %d pages", pages)
+		}
+	}
+	var buf bytes.Buffer
+	w, err := parquetio.NewWriter(&buf, f.Schema(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Write(f); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check("Writer", buf.Bytes())
+}
+
+// dictStrings is n rows of an unordered dictionary string column with
+// 50 values in rising order.
+func dictStrings(t *testing.T, n int) arrow.Array {
+	t.Helper()
+	b := array.NewDictionaryBuilder(memory.DefaultAllocator, dictStringType).(*array.BinaryDictionaryBuilder)
+	defer b.Release()
+	for i := range n {
+		if err := b.AppendString(dictValue(i, n, 50)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b.NewArray()
+}
+
+// largestAlloc records the largest single allocation made through it.
+type largestAlloc struct {
+	memory.Allocator
+	largest int
+}
+
+func (a *largestAlloc) Allocate(size int) []byte {
+	a.largest = max(a.largest, size)
+	return a.Allocator.Allocate(size)
+}
+
+func (a *largestAlloc) Reallocate(size int, b []byte) []byte {
+	a.largest = max(a.largest, size)
+	return a.Allocator.Reallocate(size, b)
+}
+
+// TestWrite_DictionaryDecodingIsPerRowGroup — a frame written in
+// several row groups decodes its dictionary columns one row group at a
+// time, nested ones included: a slice of a list or struct shares its
+// whole child array, and only the part the slice uses is decoded.
+func TestWrite_DictionaryDecodingIsPerRowGroup(t *testing.T) {
+	pool := memory.DefaultAllocator
+	const n, groups, valueBytes = 8000, 8, 1024
+	structType := arrow.StructOf(arrow.Field{Name: "v", Type: dictStringType, Nullable: true})
+	topB := array.NewDictionaryBuilder(pool, dictStringType).(*array.BinaryDictionaryBuilder)
+	defer topB.Release()
+	listB := array.NewListBuilder(pool, dictStringType)
+	defer listB.Release()
+	structB := array.NewStructBuilder(pool, structType)
+	defer structB.Release()
+	for i := range n {
+		// 16 distinct values of 1 KiB: 8 MiB decoded per column.
+		v := fmt.Sprintf("%02d", i%16) + string(bytes.Repeat([]byte{'x'}, valueBytes-2))
+		listB.Append(true)
+		structB.Append(true)
+		for _, b := range []*array.BinaryDictionaryBuilder{
+			topB,
+			listB.ValueBuilder().(*array.BinaryDictionaryBuilder),
+			structB.FieldBuilder(0).(*array.BinaryDictionaryBuilder),
+		} {
+			if err := b.AppendString(v); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	f := arraysFrame(t, []arrow.Field{
+		{Name: "top", Type: dictStringType},
+		{Name: "list", Type: arrow.ListOf(dictStringType), Nullable: true},
+		{Name: "struct", Type: structType, Nullable: true},
+	}, []arrow.Array{topB.NewArray(), listB.NewArray(), structB.NewArray()})
+
+	checked := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	mem := &largestAlloc{Allocator: checked}
+	data := writeBytes(t, f, &parquetio.WriteOptions{PageIndex: true, RowGroupRows: n / groups, Allocator: mem})
+	checked.AssertSize(t, 0)
+	if got := len(rowGroupSizes(t, data)); got != groups {
+		t.Fatalf("%d row groups, want %d", got, groups)
+	}
+	// One row group of one column decodes to 1 MiB; a buffer that
+	// grows by doubling can reach twice that. The whole column is 8.
+	const perGroup = n / groups * valueBytes
+	if mem.largest > 2*perGroup+(64<<10) {
+		t.Errorf("largest allocation %d bytes: more than one row group's decoded values (%d)", mem.largest, perGroup)
+	}
+	sameValues(t, f, readBytes(t, data))
+}

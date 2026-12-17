@@ -656,6 +656,23 @@ func TestDataPageSize_IsATarget(t *testing.T) {
 		}
 		return n
 	}
+	// A list longer than a batch is kept whole: 2048-value lists give
+	// 2048-value pages, not 1024.
+	wideB := array.NewListBuilder(pool, arrow.PrimitiveTypes.Int64)
+	defer wideB.Release()
+	for i := range 10 {
+		wideB.Append(true)
+		for j := range 2048 {
+			wideB.ValueBuilder().(*array.Int64Builder).Append(int64(i*2048 + j))
+		}
+	}
+	wide := arraysFrame(t, []arrow.Field{{Name: "l", Type: arrow.ListOf(arrow.PrimitiveTypes.Int64)}}, []arrow.Array{wideB.NewArray()})
+	wideData := writeBytes(t, wide, &parquetio.WriteOptions{PageIndex: true, DataPageSize: 1})
+	sameValues(t, wide, readBytes(t, wideData))
+	if ci := readPageIndex(t, wideData)[0][0]; ci.dataPages != 10 {
+		t.Errorf("ten 2048-value lists with a page index: %d pages, want 10 (one list each)", ci.dataPages)
+	}
+
 	plain, indexed := pageStarts(false), pageStarts(true)
 	if midList(indexed) != 0 {
 		t.Errorf("with a page index, %d of %d pages start inside a list", midList(indexed), len(indexed))

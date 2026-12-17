@@ -35,15 +35,18 @@ introduce breaking changes; check this file when upgrading.
     on the data. Numeric columns barely change; repetitive string or
     binary columns written without a dictionary lose the most.
   - **A target, not a cap or a floor:** the writer takes values in
-    batches of up to 1024 and ends the page after the batch that
+    batches, normally of 1024, and ends the page after the batch that
     reaches the target.
     - A page overshoots the target by up to one batch.
     - A batch ends where an Arrow array ends: with each frame handed
       to `Writer` or `Sink`, and at each chunk boundary of a chunked
-      column. A column written as one array gets pages of at least
-      1024 values; frames of a few rows can give pages of a few rows.
-    - For a list column under `PageIndex`, a batch is cut back to end
-      between rows, so it holds somewhat fewer than 1024 values.
+      column. A column written as one array gets pages of at least one
+      full batch; frames of a few rows can give pages of a few rows.
+    - For a list column under `PageIndex` a batch ends between rows. It
+      is cut back to the last row that ends within 1024 values, and
+      when a single row holds more than that, it runs to the end of
+      that row: a column of 2048-value lists gets pages of at least
+      2048 values.
 - Both options apply to `Write`, `WriteFile`, `NewWriter`, `Sink` and
   `SinkFile`.
 - **Arrow dictionary columns follow both options.** arrow-go writes a
@@ -58,11 +61,16 @@ introduce breaking changes; check this file when upgrading.
   - **Reading:** they still read back as dictionary columns.
   - **Cost:** the decoded values of one row group (one frame, for
     `Writer` and `Sink`) are held in memory while it is written, and
-    encoding is slower.
-  - **Dictionary page:** it holds the values in use, not the Arrow
-    dictionary as it was. Past arrow-go's 1 MiB dictionary page limit,
-    the rest of the row group is written as plain values, as for any
-    column.
+    encoding is slower. A row group cut from a nested column decodes
+    only the part of the child array it uses.
+  - **Dictionary page:** it holds the values in use, in order of first
+    appearance, not the Arrow dictionary as it was. Past arrow-go's
+    1 MiB dictionary page limit, the rest of the row group is written
+    as plain values, as for any column.
+  - **Ordered dictionaries are not decoded.** Re-encoding would
+    re-order their categories while leaving them marked ordered. They
+    are written as they are, order included, and stay one data page per
+    row group under either option.
   - **Without either option:** written as before.
 
 ## [v0.5.11]

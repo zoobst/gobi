@@ -31,6 +31,13 @@ import (
 // is still the caller's, so the column reads back as a dictionary.
 // Without those options nothing changes: the direct path stays, and
 // so do the bytes it writes.
+//
+// Ordered dictionaries are never decoded. Parquet's encoder writes a
+// dictionary in order of first appearance, so the column would read
+// back with its categories re-ordered while still marked ordered:
+// every comparison on it would change meaning. They stay on the direct
+// path, which writes the Arrow dictionary as it is, and so stay one
+// page per row group.
 
 // decodesDictionaries reports whether the options call for Arrow
 // dictionary columns to be decoded before they reach pqarrow.
@@ -38,13 +45,17 @@ func decodesDictionaries(opts *WriteOptions) bool {
 	return opts.PageIndex || opts.DataPageSize > 0
 }
 
-// denseType is dt with every dictionary type replaced by its value
-// type, and whether that changed anything. It looks inside lists,
-// structs and maps; a dictionary under any other nesting (a union, a
-// list view) is left alone, and stays on pqarrow's direct path.
+// denseType is dt with every unordered dictionary type replaced by its
+// value type, and whether that changed anything. It looks inside
+// lists, structs and maps; an ordered dictionary, or a dictionary
+// under any other nesting (a union, a list view), is left alone and
+// stays on pqarrow's direct path.
 func denseType(dt arrow.DataType) (arrow.DataType, bool) {
 	switch t := dt.(type) {
 	case *arrow.DictionaryType:
+		if t.Ordered {
+			return dt, false
+		}
 		vt, _ := denseType(t.ValueType)
 		return vt, true
 	case *arrow.ListType:
@@ -125,7 +136,18 @@ func denseArray(mem memory.Allocator, arr arrow.Array, to arrow.DataType) (arrow
 		// A dictionary whose values hold dictionaries themselves.
 		return denseArray(mem, values, to)
 	}
-	// A nested type: the same buffers around decoded children.
+	// A nested type: the same buffers around decoded children. A slice
+	// of a nested array still holds its children whole (a row group cut
+	// from a table is such a slice), so trim it to what it uses first,
+	// or every row group would decode the entire child.
+	if !coversChildren(arr) {
+		if trimmed, err := array.Concatenate([]arrow.Array{arr}, mem); err == nil {
+			defer trimmed.Release()
+			arr = trimmed
+		}
+		// On an error (a type Concatenate can't rebuild) the whole
+		// child is decoded: more work, same result.
+	}
 	data := arr.Data()
 	var childTypes []arrow.DataType
 	switch t := to.(type) {
@@ -165,6 +187,31 @@ func denseArray(mem memory.Allocator, arr arrow.Array, to arrow.DataType) (arrow
 	out := array.NewData(to, data.Len(), data.Buffers(), children, data.NullN(), data.Offset())
 	defer out.Release()
 	return array.MakeFromData(out), nil
+}
+
+// coversChildren reports whether a nested array uses all of its child
+// arrays: it starts at their first element and ends at their last.
+func coversChildren(arr arrow.Array) bool {
+	data := arr.Data()
+	if data.Offset() != 0 {
+		return false
+	}
+	switch a := arr.(type) {
+	case *array.Struct:
+		for _, c := range data.Children() {
+			if c.Len() != data.Len() {
+				return false
+			}
+		}
+	case array.ListLike:
+		var first, end int64
+		if n := a.Len(); n > 0 {
+			first, _ = a.ValueOffsets(0)
+			_, end = a.ValueOffsets(n - 1)
+		}
+		return first == 0 && end == int64(a.ListValues().Len())
+	}
+	return true
 }
 
 // denseTable is tbl with its dictionary columns decoded, under the
@@ -288,7 +335,7 @@ func dictionaryLeaves(schema *arrow.Schema, leaves int) []bool {
 	walk = func(dt arrow.DataType, under bool) {
 		switch t := dt.(type) {
 		case *arrow.DictionaryType:
-			walk(t.ValueType, true)
+			walk(t.ValueType, under || !t.Ordered)
 		case *arrow.MapType:
 			walk(t.KeyType(), under)
 			walk(t.ItemType(), under)

@@ -282,20 +282,23 @@ type WriteOptions struct {
 	// Measure on your data.
 	//
 	// It is a target, neither a cap nor a floor. The writer takes a
-	// column's values in batches of up to 1024 and ends the page
-	// after the batch that brings it to the target, so:
+	// column's values in batches, normally of 1024, and ends the
+	// page after the batch that brings it to the target, so:
 	//
 	//   - A page overshoots the target by up to one batch.
 	//   - A page holds whole batches, and a batch ends where an Arrow
 	//     array ends: with each frame handed to Writer or Sink, and at
 	//     each chunk boundary of a chunked column. A column written
-	//     as one array gets pages of at least 1024 values (the last
-	//     of a row group aside). Written in small pieces, its pages
-	//     can be as small as a piece: three one-row Write calls
+	//     as one array gets pages of at least one full batch (the
+	//     last of a row group aside). Written in small pieces, its
+	//     pages can be as small as a piece: three one-row Write calls
 	//     against a target each row exceeds make three one-row pages.
-	//   - For a list column under PageIndex, a batch is cut back to
-	//     end between rows, so it holds somewhat fewer than 1024
-	//     values.
+	//   - For a list column under PageIndex a batch isn't 1024
+	//     values: it ends between rows. It is cut back to the last
+	//     row that ends within 1024 values, and when a single row
+	//     holds more than that, it runs to the end of that row
+	//     instead. A column of 2048-value lists gets batches, and so
+	//     pages, of at least 2048 values.
 	//
 	// Arrow dictionary columns. arrow-go writes a dictionary-typed
 	// column's indices straight through, and that path never ends a
@@ -313,12 +316,20 @@ type WriteOptions struct {
 	//     and encoding took about three times as long in gobi's
 	//     measurements for a low-cardinality column.
 	//   - The dictionary page holds the values in use, in order of
-	//     first appearance, not the Arrow dictionary as it was.
+	//     first appearance, not the Arrow dictionary as it was. The
+	//     column reads back with its dictionary in that order.
 	//   - Like any column's, a dictionary that outgrows arrow-go's
 	//     1 MiB dictionary page limit is dropped for the rest of the
 	//     row group, which is then written as plain values.
 	//
-	// With neither option set they are written as before.
+	// Ordered dictionary columns are the exception, because that
+	// re-ordering would change what their order means. They are
+	// never decoded: their categories and order are written as they
+	// are, and they remain one data page per row group under either
+	// option.
+	//
+	// With neither option set, every dictionary column is written as
+	// before.
 	DataPageSize int64
 
 	// RequiredColumns names columns to write as REQUIRED (non-nullable)
