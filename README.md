@@ -304,7 +304,9 @@ built around a strongly-typed schema.
   `RowGroupRows` (predicate-pushdown-friendly small groups vs.
   compression-friendly large ones), `BloomFilterColumns` +
   `BloomFilterFPP` (equality-filter skipping in DuckDB / Spark /
-  Polars / pyarrow; gobi's reader doesn't use them yet). `parquetio.NewWriter`
+  Polars / pyarrow; gobi's reader doesn't use them yet), and
+  `PageIndex` + `DataPageSize` (per-page min/max so readers that use
+  the page index can skip pages inside a row group). `parquetio.NewWriter`
   writes a file incrementally with caller-chosen row-group
   boundaries and returns footer statistics on Close.
 - **Parallelism controls.** Package-level `SetMaxParallelism(n)` or
@@ -423,6 +425,13 @@ err := parquetio.WriteFile(df, "events.parquet", &parquetio.WriteOptions{
     RowGroupRows:       128_000,                     // 0 = arrow default cap (64Mi rows)
     BloomFilterColumns: []string{"user_id", "session_id"}, // sized per row group
     BloomFilterFPP:     0.01,                        // 0 = arrow default (0.01)
+})
+
+// Large row groups of sorted values: a page index over 256 KiB pages
+// lets a reader that uses it skip pages inside a row group.
+err = parquetio.WriteFile(df, "tracks.parquet", &parquetio.WriteOptions{
+    PageIndex:    true,      // column index + offset index on every column
+    DataPageSize: 256 << 10, // 0 = arrow default (1 MiB)
 })
 ```
 

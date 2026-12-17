@@ -227,6 +227,56 @@ type WriteOptions struct {
 	// where read patterns are full-scan.
 	RowGroupRows int64
 
+	// PageIndex writes the Parquet page index for every column: per
+	// data page, its min and max value and null count (the column
+	// index) and its byte offset and first row (the offset index).
+	// A reader that uses it can skip pages inside a row group that
+	// row-group statistics alone can't rule out, which matters most
+	// for large row groups of sorted or clustered values: a range of
+	// ids, a time window, the cells of a spatially sorted file.
+	//
+	// Default false: no page index, and the file is byte for byte
+	// what gobi wrote before the option existed.
+	//
+	// How fine the index is depends on the page size, so set
+	// DataPageSize with it: at the 1 MiB default a page of 8-byte
+	// values is 131,072 rows. The index itself costs next to nothing
+	// (under 0.01% of the file in gobi's measurements): the per-page
+	// statistics that otherwise sit in each page header are written
+	// to the index instead. The rows and the encoded pages are the
+	// same either way.
+	//
+	// A column gets no column index (its offset index is still
+	// written) when a page of it has values but no usable min and
+	// max: a string or binary column whose page minimum or maximum
+	// is longer than 4096 bytes, such as large WKB geometries, or a
+	// float page holding only NaN.
+	//
+	// gobi's own reader doesn't use the page index; it prunes by row
+	// group. Whether another engine uses it is the engine's choice.
+	PageIndex bool
+
+	// DataPageSize is the target size of a data page in bytes,
+	// counted before compression. 0 uses arrow-go's default, 1 MiB.
+	// Negative is an error. It applies with or without PageIndex and
+	// doesn't change the dictionary page.
+	//
+	// Smaller pages make the page index finer, and page skipping more
+	// precise; 128 KiB to 1 MiB is the usual range. The price is
+	// compression, since each page is compressed on its own, and it
+	// depends on the data: numeric columns barely change, repetitive
+	// string or binary columns written without a dictionary lose the
+	// most. In gobi's measurements a frame dominated by such columns
+	// grew 10% with snappy and 3% with zstd going from 1 MiB to
+	// 256 KiB pages, while its numeric columns grew under 0.1%.
+	// Measure on your data.
+	//
+	// It is a threshold, not a cap: the writer checks it every 1024
+	// values, so a page ends with the batch that takes it past the
+	// target and never holds fewer than 1024 values (fewer only at
+	// the end of a row group).
+	DataPageSize int64
+
 	// RequiredColumns names columns to write as REQUIRED (non-nullable)
 	// even when the frame's field is nullable — typical for a column
 	// read from an all-optional source whose nulls have since been
@@ -1213,7 +1263,8 @@ func checkCompressionLevel(codec Codec, level int) error {
 
 // writerProperties validates opts and builds the parquet and pqarrow
 // writer properties shared by Write and Writer: codec, row-group cap,
-// bloom filters, stored Arrow schema, timestamp coercion.
+// page size and page index, bloom filters, stored Arrow schema,
+// timestamp coercion.
 func writerProperties(opts *WriteOptions) ([]parquet.WriterProperty, []pqarrow.WriterOption, error) {
 	codec := opts.Codec
 	if codec == "" {
@@ -1239,6 +1290,15 @@ func writerProperties(opts *WriteOptions) ([]parquet.WriterProperty, []pqarrow.W
 	}
 	if opts.RowGroupRows > 0 {
 		writerProps = append(writerProps, parquet.WithMaxRowGroupLength(opts.RowGroupRows))
+	}
+	if opts.DataPageSize < 0 {
+		return nil, nil, fmt.Errorf("parquetio: DataPageSize %d is negative", opts.DataPageSize)
+	}
+	if opts.DataPageSize > 0 {
+		writerProps = append(writerProps, parquet.WithDataPageSize(opts.DataPageSize))
+	}
+	if opts.PageIndex {
+		writerProps = append(writerProps, parquet.WithPageIndexEnabled(true))
 	}
 	if opts.DisableDictionary {
 		writerProps = append(writerProps, parquet.WithDictionaryDefault(false))

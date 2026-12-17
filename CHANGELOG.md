@@ -5,6 +5,38 @@ All notable changes to gobi are documented here. Format follows
 follow [SemVer](https://semver.org). Pre-1.0 minor versions may
 introduce breaking changes; check this file when upgrading.
 
+## [v0.5.12]
+
+### Added
+
+- **`parquetio.WriteOptions.PageIndex`** writes the Parquet page index
+  (column index and offset index) for every column, so a reader that
+  uses it can skip pages inside a row group.
+  - **Default:** off. Files written without it are byte for byte what
+    they were.
+  - **Cost:** next to nothing on its own. The per-page statistics move
+    from the page headers into the index; the rows and encoded pages
+    are unchanged.
+  - **Columns without a column index:** a column keeps only its offset
+    index when one of its pages has no usable min and max, such as
+    string or binary values longer than 4096 bytes, or a float page
+    holding only NaN.
+  - **Reading:** gobi's own reader doesn't use the page index; it still
+    prunes by row group.
+- **`parquetio.WriteOptions.DataPageSize`** sets the target data page
+  size in bytes before compression. 0 keeps arrow-go's default of
+  1 MiB; negative is an error.
+  - **Use with `PageIndex`:** the index has one entry per page, so
+    smaller pages make page skipping more precise.
+  - **Cost:** smaller pages compress worse, by an amount that depends
+    on the data. Numeric columns barely change; repetitive string or
+    binary columns written without a dictionary lose the most.
+  - **Granularity:** the writer checks the size every 1024 values, so
+    a page never holds fewer than that except at the end of a row
+    group.
+- Both options apply to `Write`, `WriteFile`, `NewWriter`, `Sink` and
+  `SinkFile`.
+
 ## [v0.5.11]
 
 ### Added
