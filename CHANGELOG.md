@@ -5,7 +5,7 @@ All notable changes to gobi are documented here. Format follows
 follow [SemVer](https://semver.org). Pre-1.0 minor versions may
 introduce breaking changes; check this file when upgrading.
 
-## [Unreleased]
+## [v0.5.13]
 
 ### Fixed
 
@@ -140,6 +140,7 @@ introduce breaking changes; check this file when upgrading.
 
   Strings still go through `StrToTime` / `StrToDate`, and the error
   says so.
+
 - **Required (non-nullable) columns.** A column read from an
   all-optional source stays nullable after its nulls are filtered or
   filled. There are now two ways to mark it required:
@@ -188,6 +189,7 @@ introduce breaking changes; check this file when upgrading.
   A key is a top-level name (covering every leaf of a nested column), a
   dotted leaf path, or a generated bbox covering column. An unknown key
   is an error. `DisableDictionary` turns the file default off.
+
 - **`parquetio.ScanReader(r io.ReaderAt, size, opts)`** is `ScanFile`
   over bytes in memory or any `io.ReaderAt`. It has the same projection
   and predicate pushdown and the same parallel row-group streaming.
@@ -327,15 +329,14 @@ the globe more than once, or a hole around a pole, is an error wrapping
   so gobi stays cgo-free and the package builds for wasm. Each
   function returns a `gobi.Expr`, usable eagerly or in lazy plans:
 
-  | Function | Result |
-  |---|---|
-  | `LatLngToCell(gobi.PointExpr{Lat, Lon}, res)` | Int64 cell |
-  | `GeomToCell(geom, res)` | Int64 cell, from a point geometry column |
-  | `Parent(cell, res)`, `Resolution(cell)`, `IsValid(cell)` | Int64 / Int32 / Boolean |
-  | `CellToPoint(cell)`, `CellToBoundary(cell)` | point / polygon geometry, EPSG:4326 |
-  | `GridDisk(cell, k)` | `List<Int64>` (pair with `Explode`); `k` up to `MaxGridDiskK` (2000). A batch whose disks total more than 2^31-1 cells (List offsets are int32) is an error. |
-  | `CellToString(cell)` | hexadecimal String |
-
+  | Function                                                 | Result                                                                                                                                                       |
+  | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | `LatLngToCell(gobi.PointExpr{Lat, Lon}, res)`            | Int64 cell                                                                                                                                                   |
+  | `GeomToCell(geom, res)`                                  | Int64 cell, from a point geometry column                                                                                                                     |
+  | `Parent(cell, res)`, `Resolution(cell)`, `IsValid(cell)` | Int64 / Int32 / Boolean                                                                                                                                      |
+  | `CellToPoint(cell)`, `CellToBoundary(cell)`              | point / polygon geometry, EPSG:4326                                                                                                                          |
+  | `GridDisk(cell, k)`                                      | `List<Int64>` (pair with `Explode`); `k` up to `MaxGridDiskK` (2000). A batch whose disks total more than 2^31-1 cells (List offsets are int32) is an error. |
+  | `CellToString(cell)`                                     | hexadecimal String                                                                                                                                           |
   - **Cell type:** cells are Int64. Every valid H3 index fits, and
     Athena, Hive, Iceberg and Spark have no unsigned 64-bit type.
     Functions that take a cell also accept Uint64 columns.
@@ -367,8 +368,10 @@ the globe more than once, or a hole around a pole, is an error wrapping
 
       H3 indexes WGS 84 degrees, so transform the column to EPSG:4326
       first;
+
     - `GeomToCell` on coordinates outside longitude/latitude range
       (`ErrNotLonLat`), which usually means unlabeled projected data.
+
   - **Column names:** `h3_<res>` for `LatLngToCell`, `GeomToCell` and
     `Parent`; `<input>_res`, `_is_valid`, `_point`, `_boundary`,
     `_disk<k>` and `_str` for the others.
@@ -380,6 +383,7 @@ the globe more than once, or a hole around a pole, is an error wrapping
     cells. Cells match exactly. Within 0.1° of a pole, coordinates can
     differ by up to 1.8e-7°, because h3-go has a precision fix that the
     C library only adds in 4.6 (uber/h3-go#167).
+
 - **CI builds gobi with cgo off** for linux/arm, and builds the core,
   `geometry` and `h3` packages for `js/wasm` and `wasip1/wasm`.
 
@@ -577,6 +581,7 @@ the globe more than once, or a hole around a pole, is an error wrapping
     `SortBy`. (`Eq` and `Ne` already worked.)
 
   A null on either side gives null.
+
 - **`And`, `Or`, `Not` and string `Eq` / `Ne` read every chunk of
   their columns.** They read the first chunk only, so on a frame built
   from several batches the result was as long as that chunk, and a
@@ -708,19 +713,20 @@ Measured on an Apple M1, before → after.
 - **`SortBy` no longer sorts through reflection.** 1M rows, whole
   frame reordered:
 
-  | Key | Before | After |
-  |---|---|---|
-  | Int64 | 529 ms | 174 ms |
-  | Float64 | 727 ms | 186 ms |
-  | String | 816 ms | 259 ms |
+  | Key                       | Before | After  |
+  | ------------------------- | ------ | ------ |
+  | Int64                     | 529 ms | 174 ms |
+  | Float64                   | 727 ms | 186 ms |
+  | String                    | 816 ms | 259 ms |
   | Int64, 16 distinct values | 209 ms | 134 ms |
-  | Two keys | 762 ms | 478 ms |
+  | Two keys                  | 762 ms | 478 ms |
 
   A single numeric, temporal or string key sorts (value, row) pairs
   directly. Other keys, and several keys, still go through
   comparators, without `sort.SliceStable`'s reflection-based swaps.
   Results are unchanged: stable, nulls last, NaN before nulls.
   `Over(…).OrderBy(…)` sorts each partition the same way.
+
 - **`geojsonio.Write` appends each feature to one reused buffer,**
   reading property values from the Arrow arrays and coordinates from
   the WKB bytes, with no map or decoded geometry per row.
@@ -792,7 +798,7 @@ Measured on an Apple M1, before → after.
     each column exists, and its doc now says so. Pass both options to
     reject a missing column and a missing value.
 - **`pgio.ReadStructsQueryOpts(ctx, conn, sql, args []any,
-  structOpts...)`** is `ReadStructsQuery` with struct options. The
+structOpts...)`** is `ReadStructsQuery` with struct options. The
   query arguments move to a slice so the options can be variadic.
   `ReadStructsQuery` now calls it.
 
@@ -1001,7 +1007,7 @@ Minimum versions rise, so modules depending on gobi pick these up too.
   geometry columns of plain WKB, with the SRID in the column's CRS.
 - **pgio time filters work.** `ScanTable(...).Filter(...)` with a
   comparison against `Lit(time.Time)` failed with `unable to encode
-  … into binary format for timestamptz`, because the literal was
+… into binary format for timestamptz`, because the literal was
   bound as an integer. On `timestamptz` and `timestamp` columns it now
   runs in PostgreSQL. Two cases stay in gobi, because PostgreSQL would
   round the literal and drop matching rows: comparisons on `date`
@@ -1040,7 +1046,7 @@ Minimum versions rise, so modules depending on gobi pick these up too.
   converted.
 - **`csvio.Read` on a header-only file returns an empty Frame** with
   the struct's columns. It used to fail with `array/concat: must pass
-  at least one array`.
+at least one array`.
 
 ## [v0.5.1]
 
@@ -1075,10 +1081,10 @@ Minimum versions rise, so modules depending on gobi pick these up too.
     to switch to `*array.Int64` / `int64` (`*array.Uint64` / `uint64`
     for unsigned sources). A missed spot shows up as:
     - `ToStructs` into a `float64` field: `gobi: ToStructs: row 0 "v":
-      float field got int64`. Passing `StructCoerceNumbers()` also
+float field got int64`. Passing `StructCoerceNumbers()` also
       accepts it.
     - a direct cast: `panic: interface conversion: arrow.Array is
-      *array.Int64, not *array.Float64`.
+*array.Int64, not *array.Float64`.
 - **`ResampleEvery(...).Agg` rejects aggregations it can't compute.**
   It supports Count, Sum, Mean, Min, Max, Std and Var. Other kinds
   used to come back as a column of nulls, and a custom `Fn` as a row
@@ -1139,17 +1145,16 @@ Minimum versions rise, so modules depending on gobi pick these up too.
   it builds no Arrow output, sorts nothing, and reads only the key and
   the summed column.
 
-  | distinct keys | aggregation | before | after | unordered | allocations (before → after) |
-  |---:|---|---:|---:|---:|---:|
-  | 200,000 | sum | 95 ms | 17.6 ms | 7.6 ms | 1,602,000 → 4,200 |
-  | 200,000 | sum + 4 first | 182 ms | 33.4 ms | 16.5 ms | 3,203,000 → 5,100 |
-  | 20,000 | sum | 6.7 ms | 3.7 ms | 2.8 ms | 202,500 → 2,800 |
-  | 20,000 | sum + 4 first | 9.6 ms | 4.8 ms | 3.5 ms | 362,800 → 3,300 |
-  | 100 | sum | 2.4 ms | 2.4 ms | 2.3 ms | 3,700 → 2,300 |
-  | 100 | sum + 4 first | 2.2 ms | 2.4 ms | 2.4 ms | 4,700 → 2,700 |
+  | distinct keys | aggregation   | before |   after | unordered | allocations (before → after) |
+  | ------------: | ------------- | -----: | ------: | --------: | ---------------------------: |
+  |       200,000 | sum           |  95 ms | 17.6 ms |    7.6 ms |            1,602,000 → 4,200 |
+  |       200,000 | sum + 4 first | 182 ms | 33.4 ms |   16.5 ms |            3,203,000 → 5,100 |
+  |        20,000 | sum           | 6.7 ms |  3.7 ms |    2.8 ms |              202,500 → 2,800 |
+  |        20,000 | sum + 4 first | 9.6 ms |  4.8 ms |    3.5 ms |              362,800 → 3,300 |
+  |           100 | sum           | 2.4 ms |  2.4 ms |    2.3 ms |                3,700 → 2,300 |
+  |           100 | sum + 4 first | 2.2 ms |  2.4 ms |    2.4 ms |                4,700 → 2,700 |
 
-  Go map fold: 6.8 ms at 200,000 keys, 2.7 ms at 20,000, 1.8 ms at
-  100.
+  Go map fold: 6.8 ms at 200,000 keys, 2.7 ms at 20,000, 1.8 ms at 100.
 
 - **Taking String and Binary values sizes the value buffer up front.**
   `Take`, `SortBy` and outer joins no longer regrow and recopy it as
@@ -1186,7 +1191,7 @@ Minimum versions rise, so modules depending on gobi pick these up too.
     rejects `Null[T]`, as it already rejects `*T`.
 
 - **CSV writing in csvio.** `Write(f, w, opts)`, `WriteFile(f, path,
-  opts)`, `WriteStructs` / `WriteStructsWriter`, and a streaming
+opts)`, `WriteStructs` / `WriteStructsWriter`, and a streaming
   `NewWriter(w, schema, opts)` → `Write(frame)` → `Close()` for
   writing a table in pieces (from `ReadFileChunksFunc` or a lazy
   plan's batches) without holding it all in memory.
@@ -1295,6 +1300,7 @@ Minimum versions rise, so modules depending on gobi pick these up too.
     A read predicate only skips row groups. Rows inside a kept group
     all come back, so also apply `.Filter(pred)` if you need exact
     rows.
+
   - **SQL pushdown:** `ExprToSQL` renders it as `"col" IN (?, …)`, but
     only when every value compares in SQL exactly as gobi matches it:
     integers that fit int64, strings and booleans.
@@ -1302,7 +1308,7 @@ Minimum versions rise, so modules depending on gobi pick these up too.
       values with the high bit set. For example, a SQL `REAL` column
       widens `0.1f`, and gobi matches a date column by calendar day.
     - An empty list renders as `CASE WHEN col IS NULL THEN NULL ELSE
-      (1 = 0) END`, so nulls stay null under `NOT`, the same as in
+(1 = 0) END`, so nulls stay null under `NOT`, the same as in
       memory.
   - **Result name:** the result column is named `<column>_is_in`, like
     `IsNull`'s `<column>_is_null`.
@@ -1345,6 +1351,7 @@ Minimum versions rise, so modules depending on gobi pick these up too.
   - **Other types** are gathered one chunk at a time by arrow-go's
     take, never copied into a column-sized array first.
   - **Errors:** a bad index reports `ErrRowOutOfRange`.
+
 - **`Join` and the merge join require exactly equal key types.** Before,
   they compared only the type ID, so `timestamp[us]` and
   `timestamp[ns]` keys hashed raw values of different scales, and a
@@ -1364,7 +1371,7 @@ Minimum versions rise, so modules depending on gobi pick these up too.
   - `NewStringSeries`, `NewFloat64Series`, `NewInt64Series` and
     `NewBoolSeries`. Each takes a value slice plus an optional
     validity mask: nil means every row is valid, and `validity[i] ==
-    false` marks row i null. A mask whose length doesn't match the
+false` marks row i null. A mask whose length doesn't match the
     values panics.
   - `NewTimestampSeriesUnit(name, ts, validity, unit)` stores
     timestamps in seconds, milliseconds, microseconds or nanoseconds.
@@ -1457,11 +1464,13 @@ Minimum versions rise, so modules depending on gobi pick these up too.
     Numbers, booleans and nested values become their JSON text: numbers
     as written, nested values compacted. So `[7, "a"]` reads as `"7"`
     and `"a"`.
+
   - **`ReadOptions.AllStrings`** reads every column as String.
   - **Errors:** a record that isn't an object returns `ErrNotObject`.
   - **Throughput:** values are stored in one text buffer per column,
     and each number is parsed once. 100k NDJSON rows read at about
     200 MB/s.
+
 - **`csvio.ReadStrings` reads a CSV without a struct.** Its variants
   are `ReadFileStrings`, `ReadStringsChunksFunc` and
   `ReadFileStringsChunksFunc`.
@@ -1531,7 +1540,7 @@ Minimum versions rise, so modules depending on gobi pick these up too.
 
 - **SIMD build (`GOEXPERIMENT=simd`) retuned against amd64
   measurements** (Ryzen 7 5800X, AVX2, 4 lanes). The first run showed
-  the SIMD build about 1.6× *slower* than scalar overall; after these
+  the SIMD build about 1.6× _slower_ than scalar overall; after these
   changes it measured about 6% faster. Profiling traced the losses to
   moving vector results through memory: reading lanes back right after
   storing the vector hits a store-to-load forwarding stall. Default
@@ -1766,11 +1775,11 @@ Minimum versions rise, so modules depending on gobi pick these up too.
   Measured on 200k rows with three string fields, two of them low
   cardinality:
 
-  | Mode | Time | Allocations |
-  |---|---|---|
-  | Zero-copy (default) | 27.6 ms | 0.80 M |
-  | `StructCopyValues()` | 30.8 ms (+12%) | 1.40 M |
-  | Copy + intern the two low-cardinality fields | 34.0 ms (+23%) | 1.00 M |
+  | Mode                                         | Time           | Allocations |
+  | -------------------------------------------- | -------------- | ----------- |
+  | Zero-copy (default)                          | 27.6 ms        | 0.80 M      |
+  | `StructCopyValues()`                         | 30.8 ms (+12%) | 1.40 M      |
+  | Copy + intern the two low-cardinality fields | 34.0 ms (+23%) | 1.00 M      |
 
   Interning trades a map lookup per cell for allocations, and for the
   memory long-lived rows hold.
@@ -2014,10 +2023,10 @@ Minimum versions rise, so modules depending on gobi pick these up too.
   that meets that rate. Measured on a 10-row-group file at the
   default 1% rate:
 
-  | Column distinct values / row group | Before | After |
-  |---|---|---|
-  | 100    | 1 MiB | 2 KiB  |
-  | 20,000 | 1 MiB | 64 KiB |
+  | Column distinct values / row group | Before | After  |
+  | ---------------------------------- | ------ | ------ |
+  | 100                                | 1 MiB  | 2 KiB  |
+  | 20,000                             | 1 MiB  | 64 KiB |
 
   The whole file went from 24.4 MB to 2.3 MB (1.6 MB without any
   filters).
@@ -2034,6 +2043,7 @@ Minimum versions rise, so modules depending on gobi pick these up too.
     to hold 1 MiB. Five such columns hold ~10 MiB instead of 5 MiB.
   - **Avoiding both costs:** `BloomFilterNDV` sizes a column's filter
     from a known distinct count, as one filter with no candidates.
+
 - **`BloomFilterFPP` doc said the default was 0.05.** arrow-go's
   default is 0.01, and the comment now says so. Behavior is
   unchanged.
@@ -2073,12 +2083,12 @@ Minimum versions rise, so modules depending on gobi pick these up too.
   option now sets the arrow unit and zone with parquet-go's meaning,
   so existing parquet-go structs port unchanged:
 
-  | Tag option                    | Arrow type             | Parquet                                  |
-  |-------------------------------|------------------------|------------------------------------------|
-  | *(none)*                      | `Timestamp[ns]`        | `TIMESTAMP(NANOS, adjusted=false)`       |
-  | `timestamp`                   | `Timestamp[ms, UTC]`   | `TIMESTAMP(MILLIS, adjusted=true)`       |
-  | `timestamp(microsecond)`      | `Timestamp[us, UTC]`   | `TIMESTAMP(MICROS, adjusted=true)`       |
-  | `timestamp(nanosecond:local)` | `Timestamp[ns]`        | `TIMESTAMP(NANOS, adjusted=false)`       |
+  | Tag option                    | Arrow type           | Parquet                            |
+  | ----------------------------- | -------------------- | ---------------------------------- |
+  | _(none)_                      | `Timestamp[ns]`      | `TIMESTAMP(NANOS, adjusted=false)` |
+  | `timestamp`                   | `Timestamp[ms, UTC]` | `TIMESTAMP(MILLIS, adjusted=true)` |
+  | `timestamp(microsecond)`      | `Timestamp[us, UTC]` | `TIMESTAMP(MICROS, adjusted=true)` |
+  | `timestamp(nanosecond:local)` | `Timestamp[ns]`      | `TIMESTAMP(NANOS, adjusted=false)` |
 
   The option is read from the same tag that supplies the column name
   (`<format>`, then `gobi`, then `csv`). It also works with an empty
@@ -2089,6 +2099,7 @@ Minimum versions rise, so modules depending on gobi pick these up too.
   `ErrUnsupportedStructField` error. On other field types (such as
   `int64`) the option is still ignored. Untagged fields are
   unchanged.
+
 - **`parquetio.WriteOptions.CoerceTimestamps`** (`TimestampMillis` /
   `TimestampMicros` / `TimestampNanos`) converts every timestamp
   column to one unit on write. This covers frames that don't come
@@ -2193,8 +2204,8 @@ under scalar wrappers) so Series-level 3D ops never allocate
   - **Geographic CRS**: NEW — ECEF Euclidean via WGS84. Pre-v0.4.7
     this errored with `ErrCRSMismatch`.
   - **Zero CRS**: unchanged Cartesian.
-  Mirrors the shape of the existing 2D `Point.Distance` (which
-  already dispatches Euclidean vs Haversine).
+    Mirrors the shape of the existing 2D `Point.Distance` (which
+    already dispatches Euclidean vs Haversine).
 - **`Point.Force2D() Point` / `Point.ForceZ(alt) Point`** —
   coordinate-dimension promote/demote. Mirror PostGIS `ST_Force2D`
   and `ST_Force3DZ`.
@@ -2379,7 +2390,7 @@ the single-chunk shape they were built for.
 - **`gpkgio.WriteFile` / `WriteMany` no longer error on multi-chunk
   input.** `columnWriter` in [gpkgio/write.go](gpkgio/write.go) only
   ever supported a single-chunk fast path — `chunks := s.Column().
-  Data().Chunks(); if len(chunks) == 1 { … }` — with the fallback
+Data().Chunks(); if len(chunks) == 1 { … }` — with the fallback
   returning `unsupported column type %s for column %q`. Any Frame
   with `NumChunks() > 1` (Concat output, streaming parquet reads,
   multi-batch geojson FCs, hand-rolled `NewFrameFromTable` on a
@@ -2573,7 +2584,6 @@ existing `TestPrepared` — no callers forced to migrate.
   scan is faster on the cache-friendly slab).
 
   Query cost model:
-
   - **N < 16**: O(N) bbox-compares + k PIPs via linear scan.
   - **N ≥ 16**: O(log N + k) via inner R-tree; ring views for the
     hit sub-polygons materialize on-demand via
@@ -2660,10 +2670,10 @@ existing `TestPrepared` — no callers forced to migrate.
   populated; every other `mpSubRings` slot stays nil.
 - Concurrent-publish contracts
   ([`TestTestPrepared_MP_ConcurrentPublish_NoRace`](geometry/prepared_test.go)
-  + `_ConcurrentSameSlot_NoRace`) — 4 goroutines on distinct
-  slots + 8 goroutines racing on the SAME slot. `-race` flags
-  any regression to a plain assignment; the post-join populated-
-  slot invariant catches slot-mixup bugs `-race` can't see.
+  - `_ConcurrentSameSlot_NoRace`) — 4 goroutines on distinct
+    slots + 8 goroutines racing on the SAME slot. `-race` flags
+    any regression to a plain assignment; the post-join populated-
+    slot invariant catches slot-mixup bugs `-race` can't see.
 - Parity across all four SJoin K=1 dispatch paths
   ([sjoin_fast_test.go](sjoin_fast_test.go)):
   `TestSJoin_PointsInSingleMP_ParityWithAoS` (tree branch of
@@ -2701,11 +2711,12 @@ relaxed Sutherland-Hodgman for convex clipper × concave subject
 (Slice 19), extended SJoin + Union/Difference containment
 coverage (Slice 20), Union/SymDifference Series-level bbox concat + SJoin
 SPWithin/SPContains fast paths (Slice 21), LazyFrame AND fusion
-+ SIMD scalar-compare wire-in (Slice 22), and Int64 comparison
-kernels + CountTrue + Apple-2-lane-NEON regression fix (Slice
-23). Every entry below is a **pure addition or internal refactor
-with unchanged public signatures** — no breaking changes since
-v0.4.0.
+
+- SIMD scalar-compare wire-in (Slice 22), and Int64 comparison
+  kernels + CountTrue + Apple-2-lane-NEON regression fix (Slice
+  23). Every entry below is a **pure addition or internal refactor
+  with unchanged public signatures** — no breaking changes since
+  v0.4.0.
 
 The theme: the geometry package's per-point `[]Point` representation
 was leaving real perf on the table (40-byte structs where operations
@@ -2734,7 +2745,6 @@ protect single-op callers from fresh-view materialization overhead.
 
   Materialized via new methods that walk `[]Point` once and copy into
   parallel slabs:
-
   - `LineString.View() PointsView`
   - `MultiPoint.View() PointsView`
   - `Polygon.RingViews() []PointsView` — exterior first, then holes
@@ -2907,12 +2917,12 @@ materializing `[]Point` / `Polygon` structs the caller throws away.
   CRSes still take the AoS haversine / spherical-excess path.
 
   **Microbench on 1M-vertex WKB blob** (Apple M3 Pro, `go test
-  -bench PlanarLength_FromWKB_SoA / PlanarArea_FromWKB_SoA`):
+-bench PlanarLength_FromWKB_SoA / PlanarArea_FromWKB_SoA`):
 
-  | Scanner   | Baseline (ParseWKB + AoS) | Scanner  | Δ wall | Allocs   |
-  | --------- | ------------------------- | -------- | ------ | -------- |
-  | Length    | 12.2 ms                   | 4.0 ms   | −67%   | 2 → **0** |
-  | Area      | 6.6 ms                    | 3.5 ms   | −48%   | 3 → **0** |
+  | Scanner | Baseline (ParseWKB + AoS) | Scanner | Δ wall | Allocs    |
+  | ------- | ------------------------- | ------- | ------ | --------- |
+  | Length  | 12.2 ms                   | 4.0 ms  | −67%   | 2 → **0** |
+  | Area    | 6.6 ms                    | 3.5 ms  | −48%   | 3 → **0** |
 
   Delta grows with vertex count — at n=1024 (mid-detail admin
   boundary): −76% length, −61% area.
@@ -2924,7 +2934,7 @@ materializing `[]Point` / `Polygon` structs the caller throws away.
   build-tag-neutral (`geom_common.go`) to a paired scalar / SIMD
   implementation. Divless SIMD body: rather than compute
   `xInter = (xj-xi)*(ty-yi)/(yj-yi) + xi` and compare `tx <
-  xInter`, the vector body evaluates
+xInter`, the vector body evaluates
   `pred = (tx-xi)*(yj-yi) - (xj-xi)*(ty-yi)` and checks
   `sign(pred) != sign(dy)` — one mul less per lane, and (critically)
   **no division** on lanes where the straddle mask is false.
@@ -2967,12 +2977,12 @@ materializing `[]Point` / `Polygon` structs the caller throws away.
   **Measured on a wiggly-sine polyline benchmark** (Apple M3
   Pro, `go test -bench SimplifyDP`):
 
-  | n    | AoS recursive       | SoA iterative       | Δ wall | Allocs        |
-  | ---- | ------------------- | ------------------- | ------ | ------------- |
-  | 64   | 1.80 μs / 17 allocs | **302 ns / 3 allocs** | **−83%** | 17 → **3**    |
-  | 1K   | 126 μs / 259 allocs | **25 μs / 4 allocs**  | **−80%** | 259 → **4**   |
-  | 64K  | 81.5 ms / 17k allocs / 122 MB | **16.7 ms / 8 allocs / 242 KB** | **−80%** | 17k → **8**  |
-  | 1M   | 3.85 s / 260k allocs / 5.75 GB | **0.75 s / 11 allocs / 3.2 MB** | **−81%** | 260k → **11** |
+  | n   | AoS recursive                  | SoA iterative                   | Δ wall   | Allocs        |
+  | --- | ------------------------------ | ------------------------------- | -------- | ------------- |
+  | 64  | 1.80 μs / 17 allocs            | **302 ns / 3 allocs**           | **−83%** | 17 → **3**    |
+  | 1K  | 126 μs / 259 allocs            | **25 μs / 4 allocs**            | **−80%** | 259 → **4**   |
+  | 64K | 81.5 ms / 17k allocs / 122 MB  | **16.7 ms / 8 allocs / 242 KB** | **−80%** | 17k → **8**   |
+  | 1M  | 3.85 s / 260k allocs / 5.75 GB | **0.75 s / 11 allocs / 3.2 MB** | **−81%** | 260k → **11** |
 
   Semantics + tie-breaking match the recursive form exactly: strict
   `>` argmax picks the first occurrence, and split order is
@@ -3014,12 +3024,12 @@ intermediate for the polygon-family types.
 
   **Measured on Apple M3 Pro** vs `Prepare(ParseWKB(data))`:
 
-  | n     | `Prepare(ParseWKB)` | `PrepareFromWKB` | Δ wall  |
-  | ----- | ------------------: | ---------------: | :------ |
-  | 5     | 247 ns              | **168 ns**       | **−32%** |
-  | 64    | 1.13 μs             | **874 ns**       | **−23%** |
-  | 1K    | 13.0 μs             | **11.2 μs**      | **−14%** |
-  | 1M    | 9.52 ms             | **7.40 ms**      | **−22%** |
+  | n   | `Prepare(ParseWKB)` | `PrepareFromWKB` | Δ wall   |
+  | --- | ------------------: | ---------------: | :------- |
+  | 5   |              247 ns |       **168 ns** | **−32%** |
+  | 64  |             1.13 μs |       **874 ns** | **−23%** |
+  | 1K  |             13.0 μs |      **11.2 μs** | **−14%** |
+  | 1M  |             9.52 ms |      **7.40 ms** | **−22%** |
 
   The win is smaller than the standalone-`RingViews` case
   because `PrepareFromWKB` still retains the AoS geometry for the
@@ -3049,19 +3059,19 @@ slabs.
 
 - **Internal `planarMinDistance` rewrite**: extracts each input's
   polylines + standalone vertices into slab-form once, then
-  runs a nested slab loop tracking running-min *squared* distance
+  runs a nested slab loop tracking running-min _squared_ distance
   and calls `math.Sqrt` exactly once at the end. Every
   `GeomDistance` / `dwithin` / `WithinDistance` caller benefits
   transparently — public signatures unchanged.
 
   **Measured on Apple M3 Pro, disjoint convex Polygon×Polygon**:
 
-  | n     | Legacy AoS (closure + per-pair Hypot) | Slab-form SoA    | Δ wall     |
-  | ----- | ------------------------------------: | ---------------: | :--------- |
-  | 16    | 6.9 μs                                | **1.7 μs**       | **−76%**   |
-  | 64    | 106 μs                                | **21 μs**        | **−80%**   |
-  | 256   | 1.60 ms                               | **272 μs**       | **−83%**   |
-  | 1024  | 28.8 ms                               | **5.3 ms**       | **−82%**   |
+  | n    | Legacy AoS (closure + per-pair Hypot) | Slab-form SoA | Δ wall   |
+  | ---- | ------------------------------------: | ------------: | :------- |
+  | 16   |                                6.9 μs |    **1.7 μs** | **−76%** |
+  | 64   |                                106 μs |     **21 μs** | **−80%** |
+  | 256  |                               1.60 ms |    **272 μs** | **−83%** |
+  | 1024 |                               28.8 ms |    **5.3 ms** | **−82%** |
 
   The SoA form pays 8 allocs/op for the per-call view
   materialization (816 B → 38 KB depending on n). For workloads
@@ -3092,16 +3102,16 @@ slabs.
 
   **Measured on Apple M3 Pro, wobbly-circle Polygon exterior**:
 
-  | n     | AoS Graham (sort []Point)       | SoA Andrew (index sort)    | Δ wall     | Δ mem      |
-  | ----- | ------------------------------: | -------------------------: | :--------- | :--------- |
-  | 64    | 4.6 μs / 12.6 KB / 7 allocs     | **2.5 μs / 6.9 KB / 13 allocs** | **−45%** | **−45%**  |
-  | 1K    | 84 μs / 153 KB                  | **39 μs / 47 KB**           | **−54%** | **−69%**  |
-  | 64K   | 10.9 ms / 8.4 MB                | **6.8 ms / 2.2 MB**         | **−38%** | **−74%**  |
-  | 1M    | 212 ms / 128 MB                 | **148 ms / 32 MB**          | **−30%** | **−75%**  |
+  | n   |   AoS Graham (sort []Point) |         SoA Andrew (index sort) | Δ wall   | Δ mem    |
+  | --- | --------------------------: | ------------------------------: | :------- | :------- |
+  | 64  | 4.6 μs / 12.6 KB / 7 allocs | **2.5 μs / 6.9 KB / 13 allocs** | **−45%** | **−45%** |
+  | 1K  |              84 μs / 153 KB |               **39 μs / 47 KB** | **−54%** | **−69%** |
+  | 64K |            10.9 ms / 8.4 MB |             **6.8 ms / 2.2 MB** | **−38%** | **−74%** |
+  | 1M  |             212 ms / 128 MB |              **148 ms / 32 MB** | **−30%** | **−75%** |
 
-  Allocation *count* is slightly higher (13 vs 7) because the
+  Allocation _count_ is slightly higher (13 vs 7) because the
   wire-in extracts + reassembles the `[]Point` for the AoS
-  return type; the memory *volume* still drops 3-4× because
+  return type; the memory _volume_ still drops 3-4× because
   the sort operates on `[]int` indices instead of `[]Point`
   structs. A follow-up could pool the extraction slabs to
   match the AoS alloc count.
@@ -3119,7 +3129,6 @@ slabs.
 
 - **Wired into [`Series.GeomDistance`](series_geom_metrics.go)**
   as a bbox-disjoint fast path for projected CRSes:
-
   1. Extract `other`'s bounds + WKB blob once at Series level.
   2. Per row: read the row's bounds via `BoundsFromWKB`
      (Slice 2, zero-alloc).
@@ -3135,11 +3144,11 @@ slabs.
 
   **Measured on Apple M3 Pro, 10k-row × fixed target**:
 
-  | Row shape                  | Legacy AoS               | SoA fast path            | Δ wall     | Δ mem       |
-  | -------------------------- | -----------------------: | -----------------------: | :--------- | :---------- |
-  | 4-vertex squares (`size=4`)      | 5.53 ms / 9.33 MB / 120k allocs  | **5.29 ms / 6.86 MB / 100k allocs**  | **−4%**    | **−27%**  |
-  | 4-vertex squares (`size=50`)     | 5.84 ms / 9.31 MB / 120k allocs  | **5.50 ms / 6.85 MB / 100k allocs**  | **−6%**    | **−26%**  |
-  | 64-vertex circles                | 33.0 ms / **65.3 MB** / 120k allocs | **29.0 ms / 17.6 MB** / 100k allocs | **−12%**   | **−73%**   |
+  | Row shape                    |                          Legacy AoS |                       SoA fast path | Δ wall   | Δ mem    |
+  | ---------------------------- | ----------------------------------: | ----------------------------------: | :------- | :------- |
+  | 4-vertex squares (`size=4`)  |     5.53 ms / 9.33 MB / 120k allocs | **5.29 ms / 6.86 MB / 100k allocs** | **−4%**  | **−27%** |
+  | 4-vertex squares (`size=50`) |     5.84 ms / 9.31 MB / 120k allocs | **5.50 ms / 6.85 MB / 100k allocs** | **−6%**  | **−26%** |
+  | 64-vertex circles            | 33.0 ms / **65.3 MB** / 120k allocs | **29.0 ms / 17.6 MB** / 100k allocs | **−12%** | **−73%** |
 
   Memory is the dominant win — the AoS `ParseWKB` allocates a
   full `[]Point` per row whose size scales with vertex count.
@@ -3195,9 +3204,9 @@ did not benefit from the earlier slices.
   **Measured on Apple M3 Pro, 5k rows × fixed AOI (10% of corpus
   bbox by area — ~90% of rows expected to reject via bbox)**:
 
-  | Path                                | Legacy AoS               | Slice 14 SoA fast path    | Δ wall     | Δ mem       | Δ allocs   |
-  | ----------------------------------- | -----------------------: | ------------------------: | :--------- | :---------- | :--------- |
-  | `Series.GeomIntersects(aoi)`        | 802 μs / 2.37 MB / 20k   | **205 μs / 36 KB / 281**  | **−74%**   | **−98.5%**  | **71× fewer** |
+  | Path                         |             Legacy AoS |   Slice 14 SoA fast path | Δ wall   | Δ mem      | Δ allocs      |
+  | ---------------------------- | ---------------------: | -----------------------: | :------- | :--------- | :------------ |
+  | `Series.GeomIntersects(aoi)` | 802 μs / 2.37 MB / 20k | **205 μs / 36 KB / 281** | **−74%** | **−98.5%** | **71× fewer** |
 
   The 98.5% memory drop is the dominant metric — the AoS
   ParseWKB allocates a per-row `[]Point` object graph
@@ -3232,10 +3241,10 @@ counterparts.
 
   **Measured on Apple M3 Pro, 5k rows × fixed AOI**:
 
-  | Path                              | Legacy AoS               | Slice 15 SoA               | Δ wall     | Δ mem       | Δ allocs      |
-  | --------------------------------- | -----------------------: | -------------------------: | :--------- | :---------- | :------------ |
-  | `Series.GeomDWithin(aoi, 50)`     | 949 μs / 2.44 MB / 21k   | **319 μs / 183 KB / 2.2k** | **−66%**   | **−93%**    | 10× fewer     |
-  | `Series.GeomType()`               | 692 μs / 2.27 MB / 15k   | **85 μs / 234 KB / 42**    | **−88%**   | **−90%**    | **358× fewer** |
+  | Path                          |             Legacy AoS |               Slice 15 SoA | Δ wall   | Δ mem    | Δ allocs       |
+  | ----------------------------- | ---------------------: | -------------------------: | :------- | :------- | :------------- |
+  | `Series.GeomDWithin(aoi, 50)` | 949 μs / 2.44 MB / 21k | **319 μs / 183 KB / 2.2k** | **−66%** | **−93%** | 10× fewer      |
+  | `Series.GeomType()`           | 692 μs / 2.27 MB / 15k |    **85 μs / 234 KB / 42** | **−88%** | **−90%** | **358× fewer** |
 
   `Series.GeomType` was pure ParseWKB waste — decoded the entire
   geometry to read the type code. Now it reads a 5-byte WKB
@@ -3275,7 +3284,6 @@ Points × Polygons refine onto it.
   SJoin fast path for the `Points × (Polygons | MultiPolygons)`
   shape with `SPIntersects` or `SPWithin`. Skips both
   `decodeGeometryColumn` passes:
-
   - Left: extract `(x, y)` per row via a small WKB-Point coord
     scanner (2 float64 reads per row).
   - Right: keep raw WKB bytes + extract bounds via
@@ -3290,11 +3298,11 @@ Points × Polygons refine onto it.
 
   **Measured on Apple M3 Pro across the standard SJoin fixtures**:
 
-  | Bench                          | AoS (pre-16)             | SoA fast path (Slice 16)   | Δ wall   | Δ mem    | Δ allocs      |
-  | ------------------------------ | -----------------------: | -------------------------: | :------- | :------- | :------------ |
-  | `10kPointsIn100Polygons`       | 1.50 ms / 2.80 MB / 40k  | **1.18 ms / 2.20 MB / 30k** | **−21%** | **−21%** | 33%           |
-  | `10kPointsIn100LargePolygons`  | 584 μs / 1.50 MB / 10.6k | **224 μs / 452 KB / 317**   | **−62%** | **−70%** | **33× fewer** |
-  | `100kPointsIn10kPolygons`      | 18.9 ms / 52 MB / 622k   | **16.8 ms / 42 MB / 492k**  | **−11%** | **−18%** | 26%           |
+  | Bench                         |             AoS (pre-16) |    SoA fast path (Slice 16) | Δ wall   | Δ mem    | Δ allocs      |
+  | ----------------------------- | -----------------------: | --------------------------: | :------- | :------- | :------------ |
+  | `10kPointsIn100Polygons`      |  1.50 ms / 2.80 MB / 40k | **1.18 ms / 2.20 MB / 30k** | **−21%** | **−21%** | 33%           |
+  | `10kPointsIn100LargePolygons` | 584 μs / 1.50 MB / 10.6k |   **224 μs / 452 KB / 317** | **−62%** | **−70%** | **33× fewer** |
+  | `100kPointsIn10kPolygons`     |   18.9 ms / 52 MB / 622k |  **16.8 ms / 42 MB / 492k** | **−11%** | **−18%** | 26%           |
 
   The LargePolygons case is the standout — the AoS path decoded
   100 large polygons to full `[]Point` structures upfront; the
@@ -3309,7 +3317,6 @@ Points × Polygons refine onto it.
   Polygon on disjoint intersection; A unchanged on disjoint
   difference); Slice 17 applies it at the Series level so
   bbox-disjoint rows skip the ParseWKB entirely:
-
   - `OpIntersection` + row bbox disjoint from mask bbox →
     emit a pre-computed empty-Polygon WKB (9 bytes).
   - `OpDifference` + row bbox disjoint from other bbox →
@@ -3323,10 +3330,10 @@ Points × Polygons refine onto it.
   **Measured on Apple M3 Pro, 5k rows × small mask (~1% of
   corpus bbox by area — ~99% bbox-reject rate)**:
 
-  | Path                       | Legacy AoS                | Slice 17 SoA               | Δ wall    | Δ mem     | Δ allocs       |
-  | -------------------------- | ------------------------: | -------------------------: | :-------- | :-------- | :------------- |
-  | `Series.GeomClip(mask)`    | 1.27 ms / 3.04 MB / 35k   | **237 μs / 242 KB / 105**  | **−81%**  | **−92%**  | **334× fewer** |
-  | `Series.GeomDifference(o)` | 5.17 ms / 8.08 MB / 105k  | **337 μs / 1.19 MB / 198** | **−93%**  | **−85%**  | **530× fewer** |
+  | Path                       |               Legacy AoS |               Slice 17 SoA | Δ wall   | Δ mem    | Δ allocs       |
+  | -------------------------- | -----------------------: | -------------------------: | :------- | :------- | :------------- |
+  | `Series.GeomClip(mask)`    |  1.27 ms / 3.04 MB / 35k |  **237 μs / 242 KB / 105** | **−81%** | **−92%** | **334× fewer** |
+  | `Series.GeomDifference(o)` | 5.17 ms / 8.08 MB / 105k | **337 μs / 1.19 MB / 198** | **−93%** | **−85%** | **530× fewer** |
 
   The Difference win is the biggest — the AoS path ran the full
   Martinez-Rueda sweep for every row (even when the answer was
@@ -3348,7 +3355,6 @@ the complementary "return operand unchanged" fast paths INSIDE
 
 - **[`geometry.Boolean(a, b, OpIntersection, opts)`](geometry/clip.go)**
   now dispatches:
-
   1. Bbox disjoint → empty (unchanged trivial reject).
   2. **b convex + a's bbox ⊆ b's bbox + every a-exterior vertex
      inside b → intersection = a unchanged.** Skips the SH loop
@@ -3363,9 +3369,9 @@ the complementary "return operand unchanged" fast paths INSIDE
 
   **Measured on Apple M3 Pro**:
 
-  | Bench                                | Before (SH-only) | After (containment) | Δ wall  | Δ mem      |
-  | ------------------------------------ | ---------------: | ------------------: | :------ | :--------- |
-  | `Clip_ContainmentFastPath` (cell ⊂ disc) | 2.56 μs / 5.46 KB / 4 allocs | **1.29 μs / 192 B / 3 allocs** | **−50%** | **−96%** |
+  | Bench                                    |              Before (SH-only) |              After (containment) | Δ wall   | Δ mem    |
+  | ---------------------------------------- | ----------------------------: | -------------------------------: | :------- | :------- |
+  | `Clip_ContainmentFastPath` (cell ⊂ disc) |  2.56 μs / 5.46 KB / 4 allocs |   **1.29 μs / 192 B / 3 allocs** | **−50%** | **−96%** |
   | `Clip_MCellLoop` (user disc × 100 cells) | 187 μs / 1.02 MB / 632 allocs | **138 μs / 696 KB / 504 allocs** | **−26%** | **−30%** |
 
   On MCellLoop, ~25-30 of the 100 cells are fully inside the disc
@@ -3400,7 +3406,6 @@ output).
 
 - **[`geometry.Boolean(a, b, OpIntersection, opts)`](geometry/clip.go)**
   now dispatches (in order):
-
   1. Bbox disjoint → empty.
   2. Convex containment (Slice 18) → operand unchanged.
   3. **Convex clipper × single-ring subject + safe transitions
@@ -3413,9 +3418,9 @@ output).
 
   **Measured on Apple M3 Pro, concave L-shape × convex AOI**:
 
-  | Bench                       | Sweep baseline (wrap AOI in Multi) | Slice 19 relaxed SH | Δ wall  | Δ mem     | Δ allocs   |
-  | --------------------------- | ---------------------------------: | ------------------: | :------ | :-------- | :--------- |
-  | `Clip_RelaxedSH_LShapeInAOI` | 3.26 μs / 2.92 KB / 31 allocs      | **551 ns / 1.75 KB / 7 allocs** | **−83%** | **−40%** | **77% fewer** |
+  | Bench                        | Sweep baseline (wrap AOI in Multi) |             Slice 19 relaxed SH | Δ wall   | Δ mem    | Δ allocs      |
+  | ---------------------------- | ---------------------------------: | ------------------------------: | :------- | :------- | :------------ |
+  | `Clip_RelaxedSH_LShapeInAOI` |      3.26 μs / 2.92 KB / 31 allocs | **551 ns / 1.75 KB / 7 allocs** | **−83%** | **−40%** | **77% fewer** |
 
   Differential parity tests fuzz random star polygons × random
   AOI positions and verify area agreement with the sweep across
@@ -3430,10 +3435,12 @@ Union/Difference containment fast paths that Slice 18 introduced
 for Intersection.
 
 **Slice 20a — [`geometry.Boolean(op=OpUnion)` containment](geometry/clip.go)**:
+
 - Convex operand fully containing the other → union = the
   convex (containing) operand unchanged. Skips the sweep.
 
 **Slice 20b — [`geometry.Boolean(op=OpDifference)` containment](geometry/clip.go)**:
+
 - `a ⊆ convex b` → `a − b = empty`. Skips the sweep and returns
   an empty polygon directly.
 - The `a ⊇ b → a − b = a with b-hole` case is NOT a fast path —
@@ -3442,6 +3449,7 @@ for Intersection.
 
 **Slice 20c — [`gobi.sjoinLinesInPolygonsFastPath`](sjoin_fast.go)**:
 LineString × (Polygon | MultiPolygon) with SPIntersects.
+
 - Extract left as `LineStringViewFromWKB` slabs; right as WKB +
   bounds. R-tree over right bounds.
 - Refine: any line vertex inside right polygon via
@@ -3452,6 +3460,7 @@ LineString × (Polygon | MultiPolygon) with SPIntersects.
 
 **Slice 20d — [`gobi.sjoinPolygonsInPolygonsFastPath`](sjoin_fast.go)**:
 Single-ring Polygon × single-ring Polygon with SPIntersects.
+
 - Extract both sides as exterior-ring slabs via
   `PolygonRingViewsFromWKB` + bounds.
 - Refine: bilateral vertex-inside check (either polygon's
@@ -3462,12 +3471,12 @@ Single-ring Polygon × single-ring Polygon with SPIntersects.
 **Measured on Apple M3 Pro** (large-polygon workload where
 per-row decode dominates AoS cost):
 
-| Bench                                     | AoS baseline            | Slice 20 SoA             | Δ wall  | Δ mem      |
-| ----------------------------------------- | ----------------------: | -----------------------: | :------ | :--------- |
-| `SJoin_1kLinesIn100LargePolygons`         | 192 μs / 739 KB / 2.4k  | **123 μs / 210 KB / 2.1k** | **−36%** | **−72%**  |
-| `SJoin_1kPolysIn100LargePolygons`         | 270 μs / 891 KB / 3.4k  | **248 μs / 620 KB / 3.5k** | **−8%**  | **−30%**  |
-| `SJoin_1kLinesIn100Polygons` (5-vert)     | 407 μs / 613 KB         | 408 μs / 588 KB          | flat    | −4%        |
-| `SJoin_1kPolysIn100Polygons` (5-vert)     | 727 μs / 1.17 MB        | 619 μs / 1.29 MB         | **−15%** | +10%      |
+| Bench                                 |           AoS baseline |               Slice 20 SoA | Δ wall   | Δ mem    |
+| ------------------------------------- | ---------------------: | -------------------------: | :------- | :------- |
+| `SJoin_1kLinesIn100LargePolygons`     | 192 μs / 739 KB / 2.4k | **123 μs / 210 KB / 2.1k** | **−36%** | **−72%** |
+| `SJoin_1kPolysIn100LargePolygons`     | 270 μs / 891 KB / 3.4k | **248 μs / 620 KB / 3.5k** | **−8%**  | **−30%** |
+| `SJoin_1kLinesIn100Polygons` (5-vert) |        407 μs / 613 KB |            408 μs / 588 KB | flat     | −4%      |
+| `SJoin_1kPolysIn100Polygons` (5-vert) |       727 μs / 1.17 MB |           619 μs / 1.29 MB | **−15%** | +10%     |
 
 On small (5-vertex) right polygons the LineString fast path is
 essentially flat — the AoS ParseWKB cost is small enough that
@@ -3476,6 +3485,7 @@ polygons the fast path wins clearly on both memory and (for
 LineStrings) wall time.
 
 **Deliberately deferred**:
+
 - LineString × Polygon `SPWithin` — requires all-vertices-inside
   check plus convexity-aware guarantee. AoS handles correctly.
 - Polygon × Polygon with `SPWithin` or `SPContains` — similar.
@@ -3488,6 +3498,7 @@ level clip surface and extend the SJoin predicate matrix.
 
 **Slice 21a/b — [`Series.GeomUnion` / `Series.GeomSymDifference`
 bbox-disjoint MultiPolygon concat](series_geom_clip.go)**:
+
 - Row bbox disjoint from `other`'s bbox AND both are
   Polygon/MultiPolygon → construct a MultiPolygon WKB inline
   by concatenating the row's WKB and other's WKB. Matches
@@ -3503,11 +3514,12 @@ bbox-disjoint MultiPolygon concat](series_geom_clip.go)**:
   **Measured on Apple M3 Pro, 5k rows × small mask
   (~99% bbox-reject)**:
 
-  | Path                    | Legacy AoS               | Slice 21 SoA               | Δ wall   | Δ mem    | Δ allocs      |
-  | ----------------------- | -----------------------: | -------------------------: | :------- | :------- | :------------ |
-  | `Series.GeomUnion(o)`   | 5.50 ms / 11.06 MB / 115k | **597 μs / 3.29 MB / 5.2k** | **−89%** | **−70%** | **22× fewer** |
+  | Path                  |                Legacy AoS |                Slice 21 SoA | Δ wall   | Δ mem    | Δ allocs      |
+  | --------------------- | ------------------------: | --------------------------: | :------- | :------- | :------------ |
+  | `Series.GeomUnion(o)` | 5.50 ms / 11.06 MB / 115k | **597 μs / 3.29 MB / 5.2k** | **−89%** | **−70%** | **22× fewer** |
 
 **Slice 21c/d/e — [SJoin SPWithin / SPContains fast paths](sjoin_fast.go)**:
+
 - **21c — `sjoinPolysScanRange` SPWithin**: A ⊆ B fast path
   when B is convex — every A-vertex inside B → match (segments
   in convex sets stay in convex sets). Non-convex B falls back.
@@ -3550,7 +3562,6 @@ and the scalar-comparison Series ops weren't wired to the existing
 - **[`tryAndFusionFastPath`](filter_fused.go)** — pattern-
   matches AND-chained scalar comparisons in the LazyFrame
   expression tree and dispatches to fused compute kernels:
-
   - `Col(x) op1 lit1 AND Col(x) op2 lit2` (same column,
     two-sided range) → `compute.AndChainF64Range` in a single
     pass. No intermediate boolean columns.
@@ -3565,10 +3576,10 @@ and the scalar-comparison Series ops weren't wired to the existing
 
   **Measured on Apple M3 Pro, 100k rows**:
 
-  | Bench                             | Naive (per-op + AND) | Fused (SoA)              | Δ wall  | Δ allocs   |
-  | --------------------------------- | -------------------: | -----------------------: | :------ | :--------- |
-  | Range: `x >= lo AND x <= hi`      | 1.92 ms / 65 allocs  | **1.79 ms / 31 allocs**  | **−6%** | **−52%**   |
-  | BBox:  `xR AND yR` (4 cmps AND'd) | 4.23 ms / 151 allocs | **2.16 ms / 44 allocs**  | **−49%** | **−71%**  |
+  | Bench                            | Naive (per-op + AND) |             Fused (SoA) | Δ wall   | Δ allocs |
+  | -------------------------------- | -------------------: | ----------------------: | :------- | :------- |
+  | Range: `x >= lo AND x <= hi`     |  1.92 ms / 65 allocs | **1.79 ms / 31 allocs** | **−6%**  | **−52%** |
+  | BBox: `xR AND yR` (4 cmps AND'd) | 4.23 ms / 151 allocs | **2.16 ms / 44 allocs** | **−49%** | **−71%** |
 
   The BBox win is the standout — naive four-cmp composition
   materializes 4 intermediate boolean columns + 3 ANDs = 7
@@ -3630,11 +3641,11 @@ CountTrue bool-reduce primitive. Also fixes a pre-existing Apple
 
   **Post-fix bench on Apple M3, 1M rows**:
 
-  | Bench                | Default (scalar) | GOEXPERIMENT=simd | Ratio  |
-  | -------------------- | ---------------: | ----------------: | :----- |
-  | `CmpF64Ge_1M`        | 328 μs           | 391 μs            | ~parity |
-  | `CmpI64Ge_1M`        | 313 μs           | 381 μs            | ~parity |
-  | `CountTrue_1M`       | 292 μs           | 465 μs            | scalar body, small noise |
+  | Bench          | Default (scalar) | GOEXPERIMENT=simd | Ratio                    |
+  | -------------- | ---------------: | ----------------: | :----------------------- |
+  | `CmpF64Ge_1M`  |           328 μs |            391 μs | ~parity                  |
+  | `CmpI64Ge_1M`  |           313 μs |            381 μs | ~parity                  |
+  | `CountTrue_1M` |           292 μs |            465 μs | scalar body, small noise |
 
   Pre-fix the SIMD build was 997 μs / 1019 μs / — for the same
   three benches. Same-file constant `cmpKernelSIMDEligible`
@@ -3710,7 +3721,6 @@ archsimd-only amd64 kernels.
   to `encoding/json/v2` + `encoding/json/jsontext`.** The v2 API is
   freely importable under Go 1.27 (no `GOEXPERIMENT` flag), so
   downstream users get the migration transparently. Concrete changes:
-
   - `json.RawMessage` → `jsontext.Value` throughout the geojsonio
     Feature codec (~30 sites — struct field types, decode arguments,
     intermediate raw slices).
@@ -3724,7 +3734,6 @@ archsimd-only amd64 kernels.
 
   Beneficial side effects of the v2 backing (available on any Go 1.27
   build, migration or not):
-
   - Significantly faster unmarshal on FeatureCollection reads (the
     v1 `encoding/json` package is now internally backed by v2).
   - Marshal performance broadly at parity with v1's old
@@ -3743,9 +3752,8 @@ archsimd-only amd64 kernels.
   `simd/archsimd` 256-bit AVX2 `Float64x4` API, which was amd64-only
   and had its API revised in 1.27 (would not have compiled
   unchanged). The rewrite:
-
   - Uses the portable `simd.Float64s` type via `simd.BroadcastFloat64s`
-    + `simd.LoadFloat64s` + arithmetic methods + `.Store`.
+    - `simd.LoadFloat64s` + arithmetic methods + `.Store`.
   - Lane count is queried at runtime (2 on NEON, 4 on AVX2, 8 on
     AVX-512) rather than baked in as 4.
   - Same six elementwise Float64 kernels
@@ -3942,8 +3950,8 @@ reports true — the two symptoms called out in the report.
   Reported against Overture Maps 2026-08-19.0 transportation segments
   (`bbox: struct<xmin,xmax,ymin,ymax>` plus several list-of-struct
   fields): `ReadReader(..., &ReadOptions{Columns: {"id", "subtype",
-  "class", "geometry"}})` returned a Frame with `[id, names,
-  road_surface]` — three of four requested columns silently absent,
+"class", "geometry"}})` returned a Frame with `[id, names,
+road_surface]` — three of four requested columns silently absent,
   two unrequested columns present, and the surviving `id` column was
   the only one on the correct leaf. Files written by gobi itself were
   unaffected because the writer only emits flat schemas; the bug was
@@ -3980,7 +3988,6 @@ reports true — the two symptoms called out in the report.
   error and Timestamp columns had no expression-layer comparison path
   at all — `Col("ts").Ge(anything)` failed at `promoteForComparison`
   regardless of the RHS type. Fixed in three layers:
-
   1. `Lit(time.Time)` at [expr_eval.go](expr_eval.go) now stores the
      value as `arrow.Timestamp` (int64 UnixNano) with dtype
      `Timestamp[ns]`, matching the type from_structs.go produces for
@@ -4103,8 +4110,8 @@ reports true — the two symptoms called out in the report.
   Slow.
 
   arrow-go ships hand-written NEON SIMD (`internal/kernels/
-  cast_numeric_neon_arm64.s`) and AVX2/SSE4 (`cast_numeric_avx2_
-  amd64.s`) for numeric casts. Routing gobi's Cast through
+cast_numeric_neon_arm64.s`) and AVX2/SSE4 (`cast_numeric_avx2_
+amd64.s`) for numeric casts. Routing gobi's Cast through
   `arrow.compute.CastArray` gets us the SIMD kernel on both
   architectures for free.
 
@@ -4144,7 +4151,7 @@ reports true — the two symptoms called out in the report.
   from `[]int` to `*[]int` so the pool's pointer identity flows
   Get → dispatch → channel → worker → Put unchanged. Threaded
   through the append sites via `*partRows[w] = append(*partRows[w],
-  row)` and through the worker via a one-time `rows := *msg.rows`
+row)` and through the worker via a one-time `rows := *msg.rows`
   deref at the top of `workerConsume`.
 
   Additional measured impact on 1BRC beyond the earlier boxed-slice
@@ -4184,7 +4191,7 @@ reports true — the two symptoms called out in the report.
   allocation churn, GC background workers do 14% less work, and
   the CPU freed up serves useful compute. Peak Go heap in-use
   is nearly flat (~553 MB → ~569 MB) because the live working
-  set didn't change; only the allocation *rate* dropped.
+  set didn't change; only the allocation _rate_ dropped.
 
   Combined with the `buckets` map elimination (previous entry),
   1BRC agg wall drops from 16.6 s → 13.6 s (−18% overall) with
@@ -4236,14 +4243,14 @@ reports true — the two symptoms called out in the report.
   in a single row-loop with short-circuit on the first false, rather
   than materializing one Boolean Series per comparison + one more
   per AND. On a 2M-row bbox filter (`lat >= a AND lat <= b AND lon
-  >= c AND lon <= d`), filter cost dropped from ~98 ms to ~44 ms
-  (~55% faster) on Apple M3 Pro / Go 1.26. Predicates that don't
-  match the fused shape (column-vs-column comparisons, string
-  equality, OR branches, single leaves) fall through to the general
-  `Expr.Eval` path unchanged. Null propagation contract preserved:
-  any leaf null on a row surfaces as a null in the mask, which
-  `Frame.Filter` treats as false — same behavior as the pre-fusion
-  path.
+
+  > = c AND lon <= d`), filter cost dropped from ~98 ms to ~44 ms
+(~55% faster) on Apple M3 Pro / Go 1.26. Predicates that don't
+match the fused shape (column-vs-column comparisons, string
+equality, OR branches, single leaves) fall through to the general
+`Expr.Eval`path unchanged. Null propagation contract preserved:
+any leaf null on a row surfaces as a null in the mask, which`Frame.Filter` treats as false — same behavior as the pre-fusion
+  > path.
 
 - **Scalar-comparison fast path covers `Ne` / `Le` / `Ge`.** The
   `binOpNode.Eval` fast path that skips literal-broadcasting for
@@ -4295,6 +4302,7 @@ reports true — the two symptoms called out in the report.
   Go 1.26.
 
   Final four-way ranking on the h3-agg workload:
+
   ```
   polars      15.21 ms   (Rust SIMD)
   gobi_lazy   85.90 ms   ← tied with pandas
@@ -4379,7 +4387,7 @@ reports true — the two symptoms called out in the report.
   when the aggregation is `AggMin` / `AggMax` on a Timestamp source.
 
   Before this, `f.Lazy().GroupBy(k).Agg(Aggregation{Column: "dt",
-  Kind: AggMin})` on a Timestamp column errored with
+Kind: AggMin})` on a Timestamp column errored with
   `series is not numeric: timestamp[ns, tz=UTC]`. Workaround was
   `WithColumn(UnixNano)` before the GroupBy; that hoop-jump is
   gone. Removing it from benchmarks cut LazyFrame per-
@@ -4494,7 +4502,7 @@ fix landed.
   Previously all four routed through an internal
   `buildTimestampNsSeries` helper that hardcoded
   `{Unit: Nanosecond, TimeZone: ""}` — so a `Timestamp[ms,
-  "America/New_York"]` source became `Timestamp[ns]` with an empty
+"America/New_York"]` source became `Timestamp[ns]` with an empty
   TZ tag, and the plan-declared schema (which claimed preservation)
   disagreed with runtime output. New `buildTimestampSeriesLike`
   helper inherits the source type. Regression coverage: two tests
@@ -4563,7 +4571,6 @@ fix landed.
 - **Hilbert-curve spatial pre-sort** — the piece that turns v0.3.4's
   row-group bbox pushdown from "works on synthetic clustered files"
   into "works on real-world data." Three layers:
-
   - `geometry.HilbertIndex(x, y, bounds, order)` — pure-math
     quantized-2D-to-1D space-filling curve index. Order 16 default
     (65,536 × 65,536 grid); iterative quadrant-rotation kernel with
@@ -4602,11 +4609,11 @@ fix landed.
   `shp → parquet` dump), a small AOI query against the same file
   written insertion-order vs. Hilbert-sorted:
 
-  | Read pattern                       | ns/op     | B/op       | allocs/op |
-  |------------------------------------|----------:|-----------:|----------:|
-  | Insertion-order, no pushdown       | 2,962,573 | 27,218,131 |     4,297 |
-  | Insertion-order, WITH pushdown     | 2,958,110 | 27,339,329 |     5,086 |
-  | Hilbert-sorted, WITH pushdown      |   632,654 |  2,100,576 |     2,594 |
+  | Read pattern                   |     ns/op |       B/op | allocs/op |
+  | ------------------------------ | --------: | ---------: | --------: |
+  | Insertion-order, no pushdown   | 2,962,573 | 27,218,131 |     4,297 |
+  | Insertion-order, WITH pushdown | 2,958,110 | 27,339,329 |     5,086 |
+  | Hilbert-sorted, WITH pushdown  |   632,654 |  2,100,576 |     2,594 |
 
   Pushdown alone on shuffled data buys ~0% (row-group bboxes are
   too wide to prune anything). Hilbert-sort + pushdown: **4.7×
@@ -4631,7 +4638,6 @@ fix landed.
   planar distance. "Roads within 100m of a coastline", "AOIs within
   5km of a point of interest", "polygons within 50m of a
   track" — all map straight to this call. Three layers:
-
   - `geometry.WithinDistance(a, b, distance) bool` — pure primitive
     with a bbox-min-distance short-circuit: two shapes whose
     bounding rectangles are already farther apart than `distance`
@@ -4654,14 +4660,13 @@ fix landed.
 
 - **Two spatial-sort orderings, chosen by access pattern.** Both
   are peers — pick the one that matches how you'll query the file:
-
   - **`Frame.SortByHilbert(geomCol)` + `SortByHilbertWith(geomCol,
-    opts)` + `HilbertSortOptions`**. Space-filling-curve ordering
+opts)` + `HilbertSortOptions`**. Space-filling-curve ordering
     that preserves 2D locality symmetrically. Best for point
     queries, diagonal AOIs, and multi-file / multi-partition
     sorts that need cross-file locality — pass
     `HilbertSortOptions.Bounds = <union of all partitions'
-    bounds>` and each partition's Hilbert indices land on the same
+bounds>` and each partition's Hilbert indices land on the same
     curve, so downstream merges preserve global order.
     `SortByHilbert(geomCol)` is the thin zero-opts wrapper.
 
@@ -4826,7 +4831,7 @@ conversion).
 
 - **`ReadOptions.IncludeCoveringColumns`** (default false).
   Preserves the `WriteFile(f)` ↔ `ReadFile(path)` round-trip
-  contract: the bbox covering columns land in the *file* (for
+  contract: the bbox covering columns land in the _file_ (for
   pruning) but stay hidden from the returned frame unless the
   caller opts in. Round-trip tests read back with the same column
   count they wrote. The columns are still used for row-group
@@ -4868,7 +4873,7 @@ conversion).
   `Schema()` (from `ReadSchema`) then disagreed with the batches
   actually flowing through the executor, and downstream operators
   walked column indices into the wrong types — the `utf8 vs
-  float64` concat panic. Fixed by applying the same
+float64` concat panic. Fixed by applying the same
   covering-column projection in `ReadSchema` so plan schema and
   runtime frames stay in agreement. Same reachability caveat:
   eager path never triggered this.
@@ -4896,11 +4901,11 @@ conversion).
 - **`BenchmarkSpatialFilter_*`** in `expr_geom_bench_test.go` —
   synthetic 5000-polygon corpus, three shapes:
 
-  | Pattern                              | ns/op    | B/op    | allocs/op |
-  |--------------------------------------|---------:|--------:|----------:|
-  | Compound Expr (v0.3.4, one shot)     |  867,854 | 2.44 MB |    20,175 |
-  | Two-phase eager (cached + Series op) |  401,204 | 1.22 MB |    10,086 |
-  | Cached scalar + Expr geom filter     |  410,708 | 1.23 MB |    10,159 |
+  | Pattern                              |   ns/op |    B/op | allocs/op |
+  | ------------------------------------ | ------: | ------: | --------: |
+  | Compound Expr (v0.3.4, one shot)     | 867,854 | 2.44 MB |    20,175 |
+  | Two-phase eager (cached + Series op) | 401,204 | 1.22 MB |    10,086 |
+  | Cached scalar + Expr geom filter     | 410,708 | 1.23 MB |    10,159 |
 
   Takeaway: routing through the Expr executor costs essentially
   nothing (411μs vs 401μs, within 2.5%). The 2× cost of the
@@ -4911,8 +4916,8 @@ conversion).
   `parquetio/spatial_pushdown_bench_test.go` — 10k-polygon two-cluster
   parquet, two row groups, AOI over cluster A only:
 
-  | Read                          | ns/op   | B/op    | allocs/op |
-  |-------------------------------|--------:|--------:|----------:|
+  | Read                          |   ns/op |    B/op | allocs/op |
+  | ----------------------------- | ------: | ------: | --------: |
   | No predicate (both groups)    | 931,492 | 5.09 MB |     1,170 |
   | With predicate (1 group skip) | 598,045 | 2.49 MB |     1,080 |
 
@@ -5005,7 +5010,7 @@ conversion).
   points instead of one.
 
   Lens sampling: sample each arc between the two intersection
-  points, picking the arc direction that passes *through* the other
+  points, picking the arc direction that passes _through_ the other
   circle's center (that's the arc bounding the overlap region).
   Direction picking normalizes the CCW sweep between endpoints into
   `[0, 2π)`; if the "through" angle lies in that CCW range, sweep
@@ -5206,7 +5211,7 @@ conversion).
 
 - **Square-style Buffer**: new `BufferOptions.Style` field:
   - `BufferRound` (default, existing behavior) — semicircle caps
-    + rounded joins.
+    - rounded joins.
   - `BufferSquare` — Point emits an axis-aligned square of
     half-width = distance; LineString gets flat/extended caps +
     mitre joins; Polygon gets mitre corners. Matches shapely's
@@ -5229,15 +5234,15 @@ conversion).
   through `gobi.FromStructs` / `gobi.ToStructs` with the
   package-specific tag namespace:
 
-  | Package | Namespace | Read | Write |
-  |---|---|---|---|
-  | parquetio | `parquet:` | `ReadStructs[T]` | `WriteStructs[T]` |
-  | csvio | `csv:` | `ReadStructs[T]` / `ReadStructsReader[T]` | — (read-only pkg) |
-  | geojsonio | `geojson:` | `ReadStructs[T]` | `WriteStructs[T]` |
-  | gpkgio | `gpkg:` | `ReadStructs[T]` | `WriteStructs[T]` |
-  | shpio | `shp:` | `ReadStructs[T]` | `WriteStructs[T]` |
-  | kmlio | `kml:` | `ReadStructs[T]` | `WriteStructs[T]` |
-  | pgio | `pgio:` | `ReadStructsQuery[T]` / `ReadStructsTable[T]` | `WriteStructsTable[T]` |
+  | Package   | Namespace  | Read                                          | Write                  |
+  | --------- | ---------- | --------------------------------------------- | ---------------------- |
+  | parquetio | `parquet:` | `ReadStructs[T]`                              | `WriteStructs[T]`      |
+  | csvio     | `csv:`     | `ReadStructs[T]` / `ReadStructsReader[T]`     | — (read-only pkg)      |
+  | geojsonio | `geojson:` | `ReadStructs[T]`                              | `WriteStructs[T]`      |
+  | gpkgio    | `gpkg:`    | `ReadStructs[T]`                              | `WriteStructs[T]`      |
+  | shpio     | `shp:`     | `ReadStructs[T]`                              | `WriteStructs[T]`      |
+  | kmlio     | `kml:`     | `ReadStructs[T]`                              | `WriteStructs[T]`      |
+  | pgio      | `pgio:`    | `ReadStructsQuery[T]` / `ReadStructsTable[T]` | `WriteStructsTable[T]` |
 
   Each wrapper is ~10 lines of glue calling
   `gobi.StructTagFormat("<namespace>")` so the namespaced tag wins
@@ -5275,7 +5280,7 @@ conversion).
 - **Hole/exterior misclassification on Dissolve outputs with many
   overlapping intermediate regions.** The contour reconnection used
   to derive each ring's `isHole` flag from a `prevInRes` chain —
-  which tracks *sweep-line adjacency*, not geometric enclosure. On
+  which tracks _sweep-line adjacency_, not geometric enclosure. On
   a Dissolve intermediate with densely-nested overlapping regions
   the chain misclassified rings, producing outputs that either
   dropped area or double-counted it. The bundled bench showed a
@@ -5314,6 +5319,7 @@ calls out two open issues; both are permanent regression tests in
 `geometry/clip_polyclip_regressions_test.go` using the exact
 inputs from the upstream issues. Both cases: gobi produces the
 correct answer where polyclip-go is documented to fail.
+
 - polyclip-go issue #3 (Union of four touching rectangles):
   polyclip returns area 3, gobi returns 4 (correct).
 - polyclip-go issue #8 (Intersection of a 227-point inner polygon
@@ -5326,6 +5332,7 @@ Bundled bench pipeline: `EstimateUTMCRS → ToCRS → boolean ops` on
 500 WGS84 subject polygons clustered around Los Angeles.
 
 **Where gobi wins:**
+
 - **EstimateUTMCRS: ~83× faster than geopandas** (0.38 ms vs 31.8
   ms). gobi's implementation is direct arithmetic on bounds + a
   WGS84 → zone lookup; pyproj routes through the general PROJ4
@@ -5482,7 +5489,7 @@ without a profiler.
   Transitive bumps that came along: `thrift 0.22 → 0.24`,
   `grpc 1.80 → 1.82`, `golang.org/x/net 0.52 → 0.55`,
   `klauspost/compress 1.18.5 → 1.19`, `modernc.org/sqlite
-  1.49.1 → 1.53.0` (carrying `modernc.org/libc 1.72 → 1.73.4`).
+1.49.1 → 1.53.0` (carrying `modernc.org/libc 1.72 → 1.73.4`).
   None break API.
 
 ### Performance
@@ -5652,10 +5659,10 @@ without a profiler.
 
   Measured on Apple M3 Pro, 100k-item tree × 10k queries per iter:
 
-  | Path                          | ns/query | allocs/query |
-  |-------------------------------|---------:|-------------:|
-  | `NearestOne`                  |      942 |            0 |
-  | `Nearest(x, y, 1)`            |    2,153 |          8.6 |
+  | Path               | ns/query | allocs/query |
+  | ------------------ | -------: | -----------: |
+  | `NearestOne`       |      942 |            0 |
+  | `Nearest(x, y, 1)` |    2,153 |          8.6 |
 
   2.3× faster wall time; zero allocations vs 4,962 B/query. Callers
   doing single-nearest lookups at scale should migrate — the
@@ -5841,7 +5848,6 @@ without a profiler.
 - **`PartitionMetadata` now survives a Collect → re-lift boundary.**
   Two-part fix; both were needed for the claim to actually reach
   downstream ops.
-
   1. `LazyFrame.Collect()` propagates the plan's `PartitionMetadata`
      onto the returned Frame via `Frame.WithPartitionMeta`.
      Previously the plan's alignment claim was computed but dropped
@@ -6029,7 +6035,7 @@ without a profiler.
   `binOpNode.Eval` dispatched to `Series.AddScalar(float64)` which
   unconditionally emitted Float64. The mismatch was latent on
   single-chunk pipelines and surfaced as a `NewColumn: inconsistent
-  data type float64 vs int64` panic in `concatBatchesToFrame` the
+data type float64 vs int64` panic in `concatBatchesToFrame` the
   moment a multi-chunk source Frame flowed through the executor.
 
   Fix: `binOpNode.Eval` now routes `(IntCol op IntLit)` (op ∈
@@ -6098,8 +6104,8 @@ without a profiler.
 
   Measured on a 1M-row single-chunk Float64 column via `sumAcc.Update`:
 
-  | Path                          | ns/op | B/op | allocs/op |
-  |-------------------------------|------:|-----:|----------:|
+  | Path                           |  ns/op | B/op | allocs/op |
+  | ------------------------------ | -----: | ---: | --------: |
   | numericAt walker (multi-chunk) | 7.23ms |    0 |         0 |
   | Vectorized (single-chunk)      | 1.05ms |    0 |         0 |
 
@@ -6115,7 +6121,7 @@ without a profiler.
   `filter` / `project` / `withColumn` / `drop` / `rename` / `explode`
   streaming exec ops are coalesced by a post-Compile pass into a
   single `fusedStreamExecOp` that runs one `batch → Frame → all ops
-  → Frame → batch` cycle per input batch, instead of the previous
+→ Frame → batch` cycle per input batch, instead of the previous
   N cycles (one per op). Non-fusable ops (limit, materialize, scan,
   aggregate, join) are boundaries — fusion stops at them.
 
@@ -6132,10 +6138,10 @@ without a profiler.
   on a 200k × 20-column Float64 input with a
   `WithColumn.WithColumn.WithColumn.Filter` chain:
 
-  | Path     | ns/op | B/op     | allocs/op |
-  |----------|------:|---------:|----------:|
-  | Unfused  | 7.42ms | 165.9 MB |     4,029 |
-  | Fused    | 6.88ms | 165.8 MB |     3,156 |
+  | Path    |  ns/op |     B/op | allocs/op |
+  | ------- | -----: | -------: | --------: |
+  | Unfused | 7.42ms | 165.9 MB |     4,029 |
+  | Fused   | 6.88ms | 165.8 MB |     3,156 |
 
   Wall-time delta is 7% at 20 columns, scaling with column count
   (each boundary conversion allocates one `arrow.Column` header per
@@ -6227,7 +6233,6 @@ without a profiler.
 - **Shape-preserving `Over` — projection + aligned slice fast path.**
   Two cuts to `overNode.evalShapePreserving`'s per-partition
   allocation:
-
   1. **Referenced-column projection.** `Over` now inspects the
      inner expression's referenced columns via
      `referencedColumns(...)` and `SelectCols`-narrows the input
@@ -6238,16 +6243,16 @@ without a profiler.
      columns instead of all 22.
 
   2. **Aligned slice.** When `PartitionMetadata` proves aligned
-     + sorted contiguity, `evalShapePreservingAligned` replaces
-     the per-partition `take` (O(N) copy) with `Frame.slice`
-     (zero-copy ref-count). Partitions become Frame views, not
-     Frame copies.
+     - sorted contiguity, `evalShapePreservingAligned` replaces
+       the per-partition `take` (O(N) copy) with `Frame.slice`
+       (zero-copy ref-count). Partitions become Frame views, not
+       Frame copies.
 
   Measured on 10k rows / 100 partitions / 20 payload columns,
   eager `Col("v").Shift(1).Over("id")`:
 
-  | Path                    | ns/op | B/op    | allocs/op |
-  |-------------------------|------:|--------:|----------:|
+  | Path                    | ns/op |    B/op | allocs/op |
+  | ----------------------- | ----: | ------: | --------: |
   | General (w/ projection) | 745µs | 1.62 MB |    23,815 |
   | Aligned + slice         | 498µs | 0.98 MB |    12,097 |
 
@@ -6255,12 +6260,13 @@ without a profiler.
   aligned path. Benchmarks landed as
   `BenchmarkOver_ShapePreserving_WideFrame` vs
   `BenchmarkOver_ShapePreserving_AlignedSlice`.
+
 - **`Explode` streaming — 12.5% faster, 19% fewer allocations.**
   Measured on 10k rows × 3 list-element = 30k exploded rows,
   streaming (`explodeExecOp`) vs the previous materialize path:
 
-  | Path                   | ns/op | B/op    | allocs/op |
-  |------------------------|------:|--------:|----------:|
+  | Path                   | ns/op |    B/op | allocs/op |
+  | ---------------------- | ----: | ------: | --------: |
   | Materialize (baseline) | 456µs | 3.12 MB |       180 |
   | Streaming (new)        | 399µs | 2.75 MB |       146 |
 
@@ -6272,14 +6278,15 @@ without a profiler.
   exploded batches immediately instead of after a full buffered
   materialize. Benchmarks landed as `BenchmarkExplode_Streaming`
   vs `BenchmarkExplode_Materialize`.
+
 - **collect-set aggregation now streams — 75% faster, 98.7% fewer
   allocations.** Measured on 100k rows / 100 groups with
   `NewStringSetAggregator`:
 
-  | Path                    | ns/op | B/op | allocs/op |
-  |-------------------------|------:|-----:|----------:|
-  | Materialize (baseline)  | 7.64ms | 14.16 MB | 302,873 |
-  | Streaming (Incremental) | 1.92ms |  9.60 MB |   4,043 |
+  | Path                    |  ns/op |     B/op | allocs/op |
+  | ----------------------- | -----: | -------: | --------: |
+  | Materialize (baseline)  | 7.64ms | 14.16 MB |   302,873 |
+  | Streaming (Incremental) | 1.92ms |  9.60 MB |     4,043 |
 
   The allocation count reduction (~75× fewer) comes from removing
   the `concatBatchesToFrame` copy inside `materializeExecOp` —
@@ -6381,6 +6388,7 @@ without a profiler.
   scan paths honor filters via a precomputed per-agg `[]bool` mask.
   `aggFast` (single-primitive-key path) bails when any agg has a
   filter — falls through to the general path.
+
 - **Typed row extraction on `Series`.** Ergonomic accessors that
   copy a Series' values into a fresh `[]T` Go slice without needing
   to walk arrow chunks by hand:
@@ -6399,6 +6407,7 @@ without a profiler.
   Sits between the raw arrow chunk API (fast but needs walking +
   type-asserting each Series) and `ToStructs[T]` (which needs a
   matching Go struct).
+
 - **`Expr.ListUnion(other)` — per-row deduplicated list union.**
   Both sides must be `List<T>` with the same element type; row `i`'s
   output is the union of left[i] and right[i] with duplicates removed,
@@ -6425,13 +6434,14 @@ without a profiler.
   Composes with `IsNull` / `IsNotNull` for mean-fill / null-fallback
   patterns. Not short-circuit — all three subtrees are evaluated in
   full; split into filtered pipelines if that matters.
+
 - **Built-in distinct-set aggregators — `List<T>` collect_set.**
   Ready-to-use `Aggregator` factories for the common "give me the set
   of distinct X per group" pattern, matching polars `.list.unique()`
   / Spark `collect_set(x)`:
   - `NewStringSetAggregator()` → `List<String>`
-  - `NewInt64SetAggregator()`  → `List<Int64>`
-  - `NewInt32SetAggregator()`  → `List<Int32>`
+  - `NewInt64SetAggregator()` → `List<Int64>`
+  - `NewInt32SetAggregator()` → `List<Int32>`
   - `NewUint64SetAggregator()` → `List<Uint64>` (h3 cell-id shape)
   - `NewUint32SetAggregator()` → `List<Uint32>`
 
@@ -6604,7 +6614,7 @@ without a profiler.
 ### Changed
 
 - **BREAKING: `gobi.Aggregator` interface gained a `Merge(other
-  Aggregator) error` method.** Every custom aggregator must now
+Aggregator) error` method.** Every custom aggregator must now
   implement Merge, which combines a peer instance's state into the
   receiver (used by future parallel/window paths — v0.2 hash-partition
   aggregate never splits a group across workers, so the current
@@ -6768,7 +6778,7 @@ entry points.
   ExtendedData. Empty `ReadOptions` / `WriteOptions` stubs
   reserved for future config.
 - **`shpio`** — ESRI Shapefile read/write (`.shp` + `.shx` + `.dbf`
-  + optional `.prj`). Empty `ReadOptions` / `WriteOptions` stubs.
+  - optional `.prj`). Empty `ReadOptions` / `WriteOptions` stubs.
 
 ### Cross-format
 
