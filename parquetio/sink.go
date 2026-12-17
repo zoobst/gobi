@@ -64,10 +64,15 @@ func SinkFile(lf *gobi.LazyFrame, path string, opts *WriteOptions) (*FileStats, 
 // given permissions, less the umask. The name is fixed-length and
 // independent of path's: appending a suffix to path's own name would
 // push one near the filesystem's limit (255 bytes on most) past it.
+//
+// The directory part of path is used exactly as given. filepath.Dir
+// and filepath.Join clean it, and cleaning "link/../out" to "out" is
+// wrong when link is a symlink: the OS resolves the link first, so
+// ".." is the target's parent, not the link's.
 func createBeside(path string, perm fs.FileMode) (*os.File, error) {
-	dir := filepath.Dir(path)
+	dir, _ := filepath.Split(path) // "" or ends in a separator; not cleaned
 	for range 100 {
-		name := filepath.Join(dir, fmt.Sprintf(".gobi-sink-%016x.tmp", rand.Uint64()))
+		name := dir + fmt.Sprintf(".gobi-sink-%016x.tmp", rand.Uint64())
 		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
 		if errors.Is(err, fs.ErrExist) {
 			continue

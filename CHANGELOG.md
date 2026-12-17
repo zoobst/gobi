@@ -127,6 +127,10 @@ introduce breaking changes; check this file when upgrading.
     - The temporary file's name is short and independent of the
       destination's, so a destination name at the filesystem's limit
       (255 bytes) works as it does with `WriteFile`.
+    - The temporary file is opened in the destination's directory as
+      the path spells it, so a path through a symlinked directory,
+      such as `link/../out/data.parquet`, resolves as it does with
+      `WriteFile`.
 
 ### Changed
 

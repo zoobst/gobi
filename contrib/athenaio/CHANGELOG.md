@@ -19,7 +19,7 @@ see [Versioning](#versioning) below.
 - **AWS SDK:** core v1.47.5, config v1.33.13, Athena v1.66.8, Glue
   v1.172.2, S3 v1.114.6 and smithy-go v1.28.7. The Athena client now
   parses table metadata whose `Parameters` contain a null value.
-- **arrow-go** stays at v18.7.0, as in gobi.
+- **arrow-go** v18.9.0 (from v18.7.0), as in gobi.
 - **Go:** build with Go 1.27.2 or later, for the standard-library
   fixes in `net/http`, `crypto/tls` and `crypto/x509`.
 

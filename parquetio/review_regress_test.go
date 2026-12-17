@@ -264,3 +264,65 @@ func TestSinkFile_LongFileName(t *testing.T) {
 		t.Errorf("read back %d rows, want 500", got.NumRows())
 	}
 }
+
+// TestSinkFile_PathThroughSymlink — SinkFile opens its temporary file
+// in the directory the OS resolves path to, not the one a lexical
+// clean of path names: link/../out is the symlink target's sibling,
+// not the link's.
+func TestSinkFile_PathThroughSymlink(t *testing.T) {
+	in := sinkFixture(t, 500)
+	base := t.TempDir()
+	for _, d := range []string{"real/sub", "real/out"} {
+		if err := os.MkdirAll(filepath.Join(base, filepath.FromSlash(d)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(base, "real", "sub"), filepath.Join(base, "link")); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	// Built by hand: filepath.Join would clean "link/.." away.
+	sep := string(filepath.Separator)
+	path := base + sep + "link" + sep + ".." + sep + "out" + sep + "data.parquet"
+	src, err := parquetio.ReadFile(in, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Release()
+	if err := parquetio.WriteFile(src, path, nil); err != nil {
+		t.Skipf("the OS doesn't resolve %s through the link: %v", path, err)
+	}
+	resolved := filepath.Join(base, "real", "out", "data.parquet")
+	if err := os.Remove(resolved); err != nil {
+		t.Fatalf("WriteFile didn't write through the link: %v", err)
+	}
+
+	// A new destination, then the same file rewritten in place.
+	for i, from := range []string{in, path} {
+		stats, err := parquetio.SinkFile(parquetio.ScanFile(from, nil), path, nil)
+		if err != nil {
+			t.Fatalf("SinkFile %d: %v", i, err)
+		}
+		if stats.NumRows != 500 {
+			t.Errorf("wrote %d rows, want 500", stats.NumRows)
+		}
+		if _, err := os.Stat(resolved); err != nil {
+			t.Errorf("SinkFile %d: nothing at the resolved path: %v", i, err)
+		}
+		noTempFiles(t, filepath.Dir(resolved))
+	}
+}
+
+// TestSinkFile_BareFileName — a path with no directory part writes to
+// the working directory.
+func TestSinkFile_BareFileName(t *testing.T) {
+	in := sinkFixture(t, 500)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if _, err := parquetio.SinkFile(parquetio.ScanFile(in, nil), "bare.parquet", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bare.parquet")); err != nil {
+		t.Error(err)
+	}
+	noTempFiles(t, dir)
+}
