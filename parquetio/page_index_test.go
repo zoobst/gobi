@@ -183,7 +183,8 @@ func checkOffsetIndex(t *testing.T, g int, ci chunkIndex) []int64 {
 }
 
 // sameValues fails unless a and b hold the same columns, in order,
-// with the same values (NaN equal to NaN).
+// with the same values (NaN equal to NaN). Values are compared, not
+// their layout: chunking and dictionary order may differ.
 func sameValues(t *testing.T, a, b *gobi.Frame) {
 	t.Helper()
 	if fmt.Sprint(a.ColumnNames()) != fmt.Sprint(b.ColumnNames()) || a.NumRows() != b.NumRows() {
@@ -193,10 +194,31 @@ func sameValues(t *testing.T, a, b *gobi.Frame) {
 	defer at.Release()
 	defer bt.Release()
 	for i := range int(at.NumCols()) {
-		if !array.ChunkedApproxEqual(at.Column(i).Data(), bt.Column(i).Data(), array.WithNaNsEqual(true), array.WithAbsTolerance(0)) {
-			t.Errorf("column %s differs", at.Column(i).Name())
+		ac, bc := at.Column(i).Data(), bt.Column(i).Data()
+		if arrow.TypeEqual(ac.DataType(), bc.DataType()) &&
+			array.ChunkedApproxEqual(ac, bc, array.WithNaNsEqual(true), array.WithAbsTolerance(0)) {
+			continue
+		}
+		av, bv := valueStrings(ac), valueStrings(bc)
+		for r := range av {
+			if av[r] != bv[r] {
+				t.Errorf("column %s differs at row %d: %s and %s", at.Column(i).Name(), r, av[r], bv[r])
+				break
+			}
 		}
 	}
+}
+
+// valueStrings renders each row of c, with dictionaries resolved to
+// their values.
+func valueStrings(c *arrow.Chunked) []string {
+	out := make([]string, 0, c.Len())
+	for _, chunk := range c.Chunks() {
+		for r := range chunk.Len() {
+			out = append(out, chunk.ValueStr(r))
+		}
+	}
+	return out
 }
 
 func writeBytes(t *testing.T, f *gobi.Frame, opts *parquetio.WriteOptions) []byte {
@@ -550,5 +572,95 @@ func TestWrite_PageIndexEdgeCases(t *testing.T) {
 	defer empty.Release()
 	if back := readBytes(t, writeBytes(t, empty, &parquetio.WriteOptions{PageIndex: true})); back.NumRows() != 0 {
 		t.Errorf("empty frame read back with %d rows", back.NumRows())
+	}
+}
+
+// TestDataPageSize_IsATarget — the page size is checked after each
+// batch of values, and a batch ends with a write call: small frames
+// through a Writer make small pages, and a list column's pages are cut
+// between rows once it has a page index.
+func TestDataPageSize_IsATarget(t *testing.T) {
+	f, _ := pageIndexFrame(t, 3)
+	var buf bytes.Buffer
+	w, err := parquetio.NewWriter(&buf, f.Schema(), &parquetio.WriteOptions{DataPageSize: 1, SkipBboxCovering: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		row, err := f.Slice(i, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = w.Write(row)
+		row.Release()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	index := readPageIndex(t, buf.Bytes())
+	if len(index) != 1 || index[0][0].dataPages != 3 {
+		t.Errorf("three one-row writes: %d row groups, id in %d pages; want 1 row group of 3 pages", len(index), index[0][0].dataPages)
+	}
+
+	// 20k lists of 1 to 7 values. Without the index a page is cut
+	// after a batch of values, wherever in a list that falls; with it,
+	// only between lists.
+	pool := memory.DefaultAllocator
+	listB := array.NewListBuilder(pool, arrow.PrimitiveTypes.Int64)
+	defer listB.Release()
+	const lists = 20_000
+	starts := make(map[int64]bool, lists) // value offsets where a list starts
+	var values int64
+	for i := range lists {
+		starts[values] = true
+		listB.Append(true)
+		for j := range 1 + i%7 {
+			listB.ValueBuilder().(*array.Int64Builder).Append(int64(i + j))
+			values++
+		}
+	}
+	lf := arraysFrame(t, []arrow.Field{{Name: "l", Type: arrow.ListOf(arrow.PrimitiveTypes.Int64)}}, []arrow.Array{listB.NewArray()})
+	pageStarts := func(on bool) (offsets []int64) {
+		t.Helper()
+		data := writeBytes(t, lf, &parquetio.WriteOptions{PageIndex: on, DataPageSize: 4 << 10})
+		sameValues(t, lf, readBytes(t, data))
+		rdr, err := file.NewParquetReader(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rdr.Close()
+		pages, err := rdr.RowGroup(0).GetColumnPageReader(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var at int64
+		for pages.Next() {
+			if p, ok := pages.Page().(*file.DataPageV1); ok {
+				offsets = append(offsets, at)
+				at += int64(p.NumValues())
+			}
+		}
+		if err := pages.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return offsets
+	}
+	midList := func(offsets []int64) (n int) {
+		for _, o := range offsets {
+			if !starts[o] {
+				n++
+			}
+		}
+		return n
+	}
+	plain, indexed := pageStarts(false), pageStarts(true)
+	if midList(indexed) != 0 {
+		t.Errorf("with a page index, %d of %d pages start inside a list", midList(indexed), len(indexed))
+	}
+	if midList(plain) == 0 {
+		t.Errorf("without a page index, none of %d pages starts inside a list; the docs say the two files differ", len(plain))
 	}
 }

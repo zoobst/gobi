@@ -15,8 +15,11 @@ introduce breaking changes; check this file when upgrading.
   - **Default:** off. Files written without it are byte for byte what
     they were.
   - **Cost:** next to nothing on its own. The per-page statistics move
-    from the page headers into the index; the rows and encoded pages
-    are unchanged.
+    from the page headers into the index.
+  - **What changes in the file:** the rows never do. The pages stay
+    the same too, except for list columns, whose pages are cut between
+    rows when the index is on (between values otherwise, mid-list
+    included), and Arrow dictionary columns, described below.
   - **Columns without a column index:** a column keeps only its offset
     index when one of its pages has no usable min and max, such as
     string or binary values longer than 4096 bytes, or a float page
@@ -31,11 +34,36 @@ introduce breaking changes; check this file when upgrading.
   - **Cost:** smaller pages compress worse, by an amount that depends
     on the data. Numeric columns barely change; repetitive string or
     binary columns written without a dictionary lose the most.
-  - **Granularity:** the writer checks the size every 1024 values, so
-    a page never holds fewer than that except at the end of a row
-    group.
+  - **A target, not a cap or a floor:** the writer takes values in
+    batches of up to 1024 and ends the page after the batch that
+    reaches the target.
+    - A page overshoots the target by up to one batch.
+    - A batch ends where an Arrow array ends: with each frame handed
+      to `Writer` or `Sink`, and at each chunk boundary of a chunked
+      column. A column written as one array gets pages of at least
+      1024 values; frames of a few rows can give pages of a few rows.
+    - For a list column under `PageIndex`, a batch is cut back to end
+      between rows, so it holds somewhat fewer than 1024 values.
 - Both options apply to `Write`, `WriteFile`, `NewWriter`, `Sink` and
   `SinkFile`.
+- **Arrow dictionary columns follow both options.** arrow-go writes a
+  dictionary-typed column as one data page per row group, whatever the
+  page size, with one min and max for all of it. When `DataPageSize`
+  or `PageIndex` is set, gobi decodes such columns before writing,
+  including those inside lists, structs and maps, so they are split
+  into pages like any other column.
+  - **In the file:** still dictionary-encoded, whatever the
+    cardinality, unless `DictionaryColumns` or `DisableDictionary` says
+    otherwise.
+  - **Reading:** they still read back as dictionary columns.
+  - **Cost:** the decoded values of one row group (one frame, for
+    `Writer` and `Sink`) are held in memory while it is written, and
+    encoding is slower.
+  - **Dictionary page:** it holds the values in use, not the Arrow
+    dictionary as it was. Past arrow-go's 1 MiB dictionary page limit,
+    the rest of the row group is written as plain values, as for any
+    column.
+  - **Without either option:** written as before.
 
 ## [v0.5.11]
 

@@ -243,8 +243,18 @@ type WriteOptions struct {
 	// values is 131,072 rows. The index itself costs next to nothing
 	// (under 0.01% of the file in gobi's measurements): the per-page
 	// statistics that otherwise sit in each page header are written
-	// to the index instead. The rows and the encoded pages are the
-	// same either way.
+	// to the index instead.
+	//
+	// The rows are the same with or without it. The pages are too,
+	// except in two kinds of column:
+	//
+	//   - List columns. An indexed page has to start on a row, so the
+	//     writer cuts a list column's pages between rows; without the
+	//     index it cuts them between values, mid-list included. Their
+	//     pages start in different places, and there can be a
+	//     different number of them.
+	//   - Arrow dictionary columns, which are written differently
+	//     under this option and DataPageSize: see DataPageSize.
 	//
 	// A column gets no column index (its offset index is still
 	// written) when a page of it has values but no usable min and
@@ -271,10 +281,44 @@ type WriteOptions struct {
 	// 256 KiB pages, while its numeric columns grew under 0.1%.
 	// Measure on your data.
 	//
-	// It is a threshold, not a cap: the writer checks it every 1024
-	// values, so a page ends with the batch that takes it past the
-	// target and never holds fewer than 1024 values (fewer only at
-	// the end of a row group).
+	// It is a target, neither a cap nor a floor. The writer takes a
+	// column's values in batches of up to 1024 and ends the page
+	// after the batch that brings it to the target, so:
+	//
+	//   - A page overshoots the target by up to one batch.
+	//   - A page holds whole batches, and a batch ends where an Arrow
+	//     array ends: with each frame handed to Writer or Sink, and at
+	//     each chunk boundary of a chunked column. A column written
+	//     as one array gets pages of at least 1024 values (the last
+	//     of a row group aside). Written in small pieces, its pages
+	//     can be as small as a piece: three one-row Write calls
+	//     against a target each row exceeds make three one-row pages.
+	//   - For a list column under PageIndex, a batch is cut back to
+	//     end between rows, so it holds somewhat fewer than 1024
+	//     values.
+	//
+	// Arrow dictionary columns. arrow-go writes a dictionary-typed
+	// column's indices straight through, and that path never ends a
+	// page: the column is one data page per row group whatever the
+	// target, with one min and max for all of it. So when
+	// DataPageSize or PageIndex is set, gobi decodes such columns
+	// (also inside lists, structs and maps) and has them re-encoded
+	// like any other column. They are still dictionary-encoded in
+	// the file, whatever their cardinality unless DictionaryColumns
+	// or DisableDictionary says otherwise, and they still read back
+	// as dictionary columns. What changes:
+	//
+	//   - Writing them costs more: the decoded values of one row
+	//     group (one frame, for Writer and Sink) are held in memory,
+	//     and encoding took about three times as long in gobi's
+	//     measurements for a low-cardinality column.
+	//   - The dictionary page holds the values in use, in order of
+	//     first appearance, not the Arrow dictionary as it was.
+	//   - Like any column's, a dictionary that outgrows arrow-go's
+	//     1 MiB dictionary page limit is dropped for the rest of the
+	//     row group, which is then written as plain values.
+	//
+	// With neither option set they are written as before.
 	DataPageSize int64
 
 	// RequiredColumns names columns to write as REQUIRED (non-nullable)
@@ -576,9 +620,16 @@ func footerKeys(hasGeo bool, opts *WriteOptions) map[string]bool {
 	return keys
 }
 
-// appendFooter writes gobi's footer entries — the GeoParquet "geo"
-// entry (when meta is non-nil), then KeyValueMetadata in key order.
-func appendFooter(fw *pqarrow.FileWriter, meta *gobi.GeoParquetMetadata, opts *WriteOptions) error {
+// appendFooter writes gobi's footer entries — the stored Arrow schema
+// when gobi rather than pqarrow writes it (arrowSchema non-empty; see
+// fileSchemas), the GeoParquet "geo" entry (when meta is non-nil),
+// then KeyValueMetadata in key order.
+func appendFooter(fw *pqarrow.FileWriter, arrowSchema string, meta *gobi.GeoParquetMetadata, opts *WriteOptions) error {
+	if arrowSchema != "" {
+		if err := fw.AppendKeyValueMetadata(arrowSchemaKey, arrowSchema); err != nil {
+			return err
+		}
+	}
 	if meta != nil {
 		blob, err := marshalGeoMeta(meta)
 		if err != nil {
@@ -1263,8 +1314,9 @@ func checkCompressionLevel(codec Codec, level int) error {
 
 // writerProperties validates opts and builds the parquet and pqarrow
 // writer properties shared by Write and Writer: codec, row-group cap,
-// page size and page index, bloom filters, stored Arrow schema,
-// timestamp coercion.
+// page size and page index, bloom filters, timestamp coercion. Storing
+// the Arrow schema in the footer is left to the caller: see
+// fileSchemas.
 func writerProperties(opts *WriteOptions) ([]parquet.WriterProperty, []pqarrow.WriterOption, error) {
 	codec := opts.Codec
 	if codec == "" {
@@ -1305,7 +1357,7 @@ func writerProperties(opts *WriteOptions) ([]parquet.WriterProperty, []pqarrow.W
 	}
 	writerProps = append(writerProps, bloomProps...)
 
-	arrowProps := []pqarrow.WriterOption{pqarrow.WithStoreSchema()}
+	var arrowProps []pqarrow.WriterOption
 	if opts.Allocator != nil {
 		arrowProps = append(arrowProps, pqarrow.WithAllocator(opts.Allocator))
 	}
@@ -1366,6 +1418,11 @@ func requiredSchema(schema *arrow.Schema, cols []string) (*arrow.Schema, error) 
 // names a top-level column — every leaf under it — or one leaf's
 // dotted Parquet path), and for every other leaf the automatic cost
 // check, which arrow-go alone applies only to uncompressed columns.
+//
+// A leaf of an Arrow dictionary column that gobi decodes before
+// writing (see dense_dict.go) is the exception to the check: written
+// directly, such a column keeps its dictionary whatever its
+// cardinality, and it does the same decoded.
 func dictionaryProps(onDisk *arrow.Schema, opts *WriteOptions) ([]parquet.WriterProperty, error) {
 	sc, err := pqarrow.ToParquet(onDisk, nil, pqarrow.DefaultWriterProps())
 	if err != nil {
@@ -1397,6 +1454,10 @@ func dictionaryProps(onDisk *arrow.Schema, opts *WriteOptions) ([]parquet.Writer
 			return nil, fmt.Errorf("parquetio: DictionaryColumns[%q]: %w", key, gobi.ErrColumnNotFound)
 		}
 	}
+	var decoded []bool
+	if decodesDictionaries(opts) && !opts.DisableDictionary {
+		decoded = dictionaryLeaves(onDisk, sc.NumColumns())
+	}
 	props := make([]parquet.WriterProperty, 0, 2*sc.NumColumns())
 	for i := range sc.NumColumns() {
 		path := sc.Column(i).ColumnPath()
@@ -1405,9 +1466,37 @@ func dictionaryProps(onDisk *arrow.Schema, opts *WriteOptions) ([]parquet.Writer
 			props = append(props, parquet.WithDictionaryPath(path, *on), parquet.WithDictionaryCostFallbackPath(path, false))
 			continue
 		}
+		if decoded != nil && decoded[i] {
+			props = append(props, parquet.WithDictionaryPath(path, true), parquet.WithDictionaryCostFallbackPath(path, false))
+			continue
+		}
 		props = append(props, parquet.WithDictionaryCostFallbackPath(path, true))
 	}
 	return props, nil
+}
+
+// fileSchemas settles what pqarrow's writer is given for a file whose
+// on-disk Arrow schema is onDisk (the frame's, plus any generated
+// covering columns):
+//
+//   - schema: the writer's schema. onDisk without the footer keys gobi
+//     writes itself (writerSchema), and, when dictionary columns are
+//     decoded for writing, with those columns at their value types.
+//   - dense: whether tables must go through denseTable before they
+//     match schema.
+//   - arrowSchema: the footer's stored Arrow schema when gobi has to
+//     write it (appendFooter), because the writer's schema is no longer
+//     the one a reader should get back. Empty when pqarrow stores it,
+//     which arrowProps then asks for.
+func fileSchemas(onDisk *arrow.Schema, hasGeo bool, opts *WriteOptions, arrowProps []pqarrow.WriterOption) (schema *arrow.Schema, dense bool, arrowSchema string, _ []pqarrow.WriterOption, err error) {
+	schema = writerSchema(onDisk, footerKeys(hasGeo, opts))
+	if !decodesDictionaries(opts) || !hasDictionary(schema) {
+		return schema, false, "", append(arrowProps, pqarrow.WithStoreSchema()), nil
+	}
+	if arrowSchema, err = storedArrowSchema(schema); err != nil {
+		return nil, false, "", nil, err
+	}
+	return denseSchema(schema), true, arrowSchema, arrowProps, nil
 }
 
 type writeOnly struct{ w io.Writer }
@@ -1464,10 +1553,15 @@ func Write(f *gobi.Frame, w io.Writer, opts *WriteOptions) error {
 		return err
 	}
 	writerProps = append(writerProps, dictProps...)
+	schema, dense, arrowSchema, arrowProps, err := fileSchemas(augmented.Schema(), meta != nil, opts, arrowProps)
+	if err != nil {
+		return err
+	}
+	props := parquet.NewWriterProperties(writerProps...)
 	writer, err := pqarrow.NewFileWriter(
-		writerSchema(augmented.Schema(), footerKeys(meta != nil, opts)),
+		schema,
 		writeOnly{w: w},
-		parquet.NewWriterProperties(writerProps...),
+		props,
 		pqarrow.NewArrowWriterProperties(arrowProps...),
 	)
 	if err != nil {
@@ -1483,12 +1577,16 @@ func Write(f *gobi.Frame, w io.Writer, opts *WriteOptions) error {
 	// the parquet footer is written on Close, so a truncated/invalid
 	// output leaves diagnostic value in Close's return even when the
 	// primary error is more informative.
-	if err := writer.WriteTable(tbl, int64(augmented.NumRows())); err != nil {
-		tbl.Release()
-		return errors.Join(err, writer.Close())
+	if dense {
+		err = writeDenseTable(writer, opts.Allocator, tbl, schema, props.MaxRowGroupLength())
+	} else {
+		err = writer.WriteTable(tbl, int64(augmented.NumRows()))
 	}
 	tbl.Release()
-	if err := appendFooter(writer, meta, opts); err != nil {
+	if err != nil {
+		return errors.Join(err, writer.Close())
+	}
+	if err := appendFooter(writer, arrowSchema, meta, opts); err != nil {
 		return errors.Join(err, writer.Close())
 	}
 	return writer.Close()

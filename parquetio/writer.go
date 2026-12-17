@@ -53,6 +53,12 @@ type Writer struct {
 	opts *WriteOptions            // coverings / footer entries, applied per Write and at Close
 	geo  *gobi.GeoParquetMetadata // merged across writes; nil if no geometry
 
+	// Set when dictionary columns are decoded for writing (see
+	// dense_dict.go): the schema fw was opened with, and the caller's
+	// schema as the footer entry Close writes in pqarrow's place.
+	denseSchema *arrow.Schema
+	arrowSchema string
+
 	rows         int64 // rows written so far, all row groups
 	rowGroupRows int64 // rows in the current row group
 	cutPending   bool  // EndRowGroup was called; start a new group on the next row
@@ -112,9 +118,13 @@ func NewWriter(w io.Writer, schema *arrow.Schema, opts *WriteOptions) (*Writer, 
 	}
 	writerProps = append(writerProps, dictProps...)
 
+	fileSchema, dense, arrowSchema, arrowProps, err := fileSchemas(outSchema, geo != nil, opts, arrowProps)
+	if err != nil {
+		return nil, err
+	}
 	cw := &countingWriter{w: w}
 	fw, err := pqarrow.NewFileWriter(
-		writerSchema(outSchema, footerKeys(geo != nil, opts)),
+		fileSchema,
 		cw,
 		parquet.NewWriterProperties(writerProps...),
 		pqarrow.NewArrowWriterProperties(arrowProps...),
@@ -122,7 +132,11 @@ func NewWriter(w io.Writer, schema *arrow.Schema, opts *WriteOptions) (*Writer, 
 	if err != nil {
 		return nil, err
 	}
-	return &Writer{fw: fw, cw: cw, schema: schema, opts: opts, geo: geo}, nil
+	wr := &Writer{fw: fw, cw: cw, schema: schema, opts: opts, geo: geo, arrowSchema: arrowSchema}
+	if dense {
+		wr.denseSchema = fileSchema
+	}
+	return wr, nil
 }
 
 // Write appends f's rows to the current row group. f's schema must
@@ -172,6 +186,16 @@ func (w *Writer) Write(f *gobi.Frame) error {
 
 	tbl := aug.Table()
 	defer tbl.Release()
+	if w.denseSchema != nil {
+		// Dictionary columns are decoded for writing (dense_dict.go).
+		// The frame is the caller's batch, so this is one batch's worth.
+		dense, err := denseTable(w.opts.Allocator, tbl, w.denseSchema)
+		if err != nil {
+			return fmt.Errorf("parquetio: Writer.Write: %w", err)
+		}
+		defer dense.Release()
+		tbl = dense
+	}
 	tr := array.NewTableReader(tbl, tbl.NumRows())
 	defer tr.Release()
 	for tr.Next() {
@@ -217,7 +241,7 @@ func (w *Writer) Close() (*FileStats, error) {
 	if w.err != nil {
 		return nil, errors.Join(w.err, w.fw.Close())
 	}
-	if err := appendFooter(w.fw, w.geo, w.opts); err != nil {
+	if err := appendFooter(w.fw, w.arrowSchema, w.geo, w.opts); err != nil {
 		return nil, errors.Join(err, w.fw.Close())
 	}
 	if err := w.fw.Close(); err != nil {
