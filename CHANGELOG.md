@@ -71,7 +71,29 @@ introduce breaking changes; check this file when upgrading.
     re-order their categories while leaving them marked ordered. They
     are written as they are, order included, and stay one data page per
     row group under either option.
+    - This holds while the file stores their dictionary. Under
+      `DisableDictionary`, or `DictionaryColumns` false for the column,
+      an ordered dictionary column is written as plain values and reads
+      back with its categories in order of first appearance, still
+      marked ordered. That was already so before these options and is
+      unchanged.
   - **Without either option:** written as before.
+
+### Fixed
+
+- **A null under a non-nullable nested field is now an error.**
+  `Frame.CheckRequired`, and with it `parquetio`'s `Write`, `Writer`
+  and `Sink`, report `ErrNullInRequired` for a null struct field, list
+  element or map item whose field is declared non-nullable. Before,
+  only top-level columns were checked, and such a null was written as
+  a zero value (`""`, `0`).
+  - **What counts:** a null where everything above it is present. The
+    fields of a null struct and the elements of a null list are not
+    looked at. A dictionary index pointing at a null entry counts.
+  - **With the page options:** a required nested dictionary field that
+    points at a null entry is rejected like any other. arrow-go refuses
+    such a dictionary when it writes it directly; decoded for the page
+    options, it would otherwise have been written as an empty string.
 
 ## [v0.5.11]
 

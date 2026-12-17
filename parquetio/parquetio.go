@@ -328,6 +328,15 @@ type WriteOptions struct {
 	// are, and they remain one data page per row group under either
 	// option.
 	//
+	// That keeps their order only while the file holds their
+	// dictionary. Written as plain values, an ordered dictionary
+	// column has no dictionary in the file: a reader rebuilds one in
+	// order of first appearance and still marks it ordered. This
+	// happens under DisableDictionary, under DictionaryColumns false
+	// for the column, and when the dictionary changes inside a row
+	// group (arrow-go then abandons it), with or without the page
+	// options.
+	//
 	// With neither option set, every dictionary column is written as
 	// before.
 	DataPageSize int64
@@ -381,7 +390,9 @@ type WriteOptions struct {
 	DictionaryColumns map[string]bool
 
 	// DisableDictionary turns dictionary encoding off for every
-	// column not enabled in DictionaryColumns.
+	// column not enabled in DictionaryColumns. An ordered Arrow
+	// dictionary column written this way loses its category order
+	// (see DataPageSize); enable it in DictionaryColumns to keep it.
 	DisableDictionary bool
 
 	// BloomFilterColumns names columns that should have a bloom
@@ -1387,9 +1398,10 @@ func writerProperties(opts *WriteOptions) ([]parquet.WriterProperty, []pqarrow.W
 // applyRequired returns f with opts.RequiredColumns marked required
 // (see gobi.Frame.WithRequired), holding its own references: release
 // it. Columns whose field already says non-nullable are checked for
-// nulls too, by position and without being changed: Parquet has
-// nowhere to put a null in a REQUIRED column, so one would be written
-// as a zero value.
+// nulls too, by position and without being changed, and so are
+// non-nullable fields nested inside any column: Parquet has nowhere to
+// put a null in a REQUIRED column, so one would be written as a zero
+// value.
 func applyRequired(f *gobi.Frame, opts *WriteOptions) (*gobi.Frame, error) {
 	if err := f.CheckRequired(); err != nil {
 		return nil, fmt.Errorf("parquetio: %w", err)

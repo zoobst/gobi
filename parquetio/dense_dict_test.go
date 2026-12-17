@@ -2,6 +2,7 @@ package parquetio_test
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -461,6 +462,15 @@ func TestWrite_OrderedDictionaryKeepsItsOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("Writer", buf.Bytes())
+
+	// DisableDictionary would write them as plain values, with no
+	// dictionary left in the file to carry the order; enabling them in
+	// DictionaryColumns keeps it.
+	check("dictionary kept by name", writeBytes(t, f, &parquetio.WriteOptions{
+		PageIndex:         true,
+		DisableDictionary: true,
+		DictionaryColumns: map[string]bool{"level": true, "levels": true},
+	}))
 }
 
 // dictStrings is n rows of an unordered dictionary string column with
@@ -542,4 +552,80 @@ func TestWrite_DictionaryDecodingIsPerRowGroup(t *testing.T) {
 		t.Errorf("largest allocation %d bytes: more than one row group's decoded values (%d)", mem.largest, perGroup)
 	}
 	sameValues(t, f, readBytes(t, data))
+}
+
+// nullCategoryStruct is three rows of struct<v: dictionary<string>>
+// whose middle row's v points at a null dictionary entry (the index
+// itself is valid), with v nullable or not.
+func nullCategoryStruct(t *testing.T, nullable bool, values arrow.DataType) *gobi.Frame {
+	t.Helper()
+	pool := memory.DefaultAllocator
+	valB := array.NewStringBuilder(pool)
+	defer valB.Release()
+	valB.Append("x")
+	valB.AppendNull()
+	vals := valB.NewArray()
+	defer vals.Release()
+	var child arrow.Array
+	if values.ID() == arrow.DICTIONARY {
+		idxB := array.NewInt32Builder(pool)
+		defer idxB.Release()
+		idxB.AppendValues([]int32{0, 1, 0}, nil)
+		idx := idxB.NewArray()
+		defer idx.Release()
+		child = array.NewDictionaryArray(values, idx, vals)
+	} else {
+		b := array.NewStringBuilder(pool)
+		defer b.Release()
+		b.Append("x")
+		b.AppendNull()
+		b.Append("x")
+		child = b.NewArray()
+	}
+	defer child.Release()
+	st := arrow.StructOf(arrow.Field{Name: "v", Type: values, Nullable: nullable})
+	data := array.NewData(st, 3, []*memory.Buffer{nil}, []arrow.ArrayData{child.Data()}, 0, 0)
+	defer data.Release()
+	return arraysFrame(t, []arrow.Field{{Name: "s", Type: st, Nullable: true}}, []arrow.Array{array.MakeFromData(data)})
+}
+
+// TestWrite_NullUnderRequiredNestedField — a null under a non-nullable
+// nested field is an error from every writer, page options or not:
+// Parquet would store it as a zero value. Decoding a dictionary column
+// for the page options must not turn the null category arrow-go
+// refuses into an empty string.
+func TestWrite_NullUnderRequiredNestedField(t *testing.T) {
+	for _, values := range []arrow.DataType{dictStringType, arrow.BinaryTypes.String} {
+		f := nullCategoryStruct(t, false, values)
+		for _, opts := range []*parquetio.WriteOptions{nil, {PageIndex: true}, {DataPageSize: 4 << 10}} {
+			name := fmt.Sprintf("%s, %+v", values, opts)
+			var buf bytes.Buffer
+			if err := parquetio.Write(f, &buf, opts); !errors.Is(err, gobi.ErrNullInRequired) {
+				t.Errorf("Write (%s): err = %v, want ErrNullInRequired", name, err)
+			}
+			w, err := parquetio.NewWriter(&buf, f.Schema(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Write(f); !errors.Is(err, gobi.ErrNullInRequired) {
+				t.Errorf("Writer.Write (%s): err = %v, want ErrNullInRequired", name, err)
+			}
+			if _, err := w.Close(); err != nil {
+				t.Errorf("Close after a rejected frame (%s): %v", name, err)
+			}
+			if _, err := parquetio.Sink(f.Lazy(), &bytes.Buffer{}, opts); !errors.Is(err, gobi.ErrNullInRequired) {
+				t.Errorf("Sink (%s): err = %v, want ErrNullInRequired", name, err)
+			}
+		}
+	}
+
+	// Where the field is nullable, the decoded column carries the null
+	// category as a null.
+	f := nullCategoryStruct(t, true, dictStringType)
+	back := readBytes(t, writeBytes(t, f, &parquetio.WriteOptions{PageIndex: true}))
+	tbl := back.Table()
+	defer tbl.Release()
+	if got := fmt.Sprint(valueStrings(tbl.Column(0).Data())); got != `[{"v":"x"} {"v":null} {"v":"x"}]` {
+		t.Errorf("nullable field read back as %s", got)
+	}
 }

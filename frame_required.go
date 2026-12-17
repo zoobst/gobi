@@ -66,19 +66,32 @@ func (f *Frame) WithRequired(cols ...string) (*Frame, error) {
 	}, nil
 }
 
-// CheckRequired reports ErrNullInRequired if any column whose field is
-// non-nullable holds a null (a dictionary index pointing at a null
-// entry counts). It goes by position, so columns that share a name are
-// each judged by their own field, and it changes nothing. Writers call
-// it: a null under a non-nullable field has no representation in a
-// REQUIRED Parquet column and would be written as a zero value.
+// CheckRequired reports ErrNullInRequired if a null sits where the
+// schema says there is none: in a column whose field is non-nullable,
+// or under a non-nullable field nested inside a column (a struct
+// field, a list's element, a map's key or item). A dictionary index
+// pointing at a null entry counts. Nested nulls count only where
+// everything above them is present: the fields of a null struct and
+// the elements of a null list are not looked at.
+//
+// It goes by position, so columns that share a name are each judged
+// by their own field, and it changes nothing. Writers call it: a null
+// under a non-nullable field has no representation in a REQUIRED
+// Parquet column and would be written as a zero value.
 func (f *Frame) CheckRequired() error {
 	for i, s := range f.series {
-		if s.field.Nullable {
+		if !s.field.Nullable {
+			if row, ok := firstNull(s); ok {
+				return fmt.Errorf("%w: column %d (%q), row %d", ErrNullInRequired, i, s.name, row)
+			}
+		}
+		if !hasRequiredNested(s.field.Type) {
 			continue
 		}
-		if row, ok := firstNull(s); ok {
-			return fmt.Errorf("%w: column %d (%q), row %d", ErrNullInRequired, i, s.name, row)
+		for _, chunk := range s.col.Data().Chunks() {
+			if path, bad := nestedRequiredNull(chunk, s.name, nil); bad {
+				return fmt.Errorf("%w: column %d (%q), nested field %q", ErrNullInRequired, i, s.name, path)
+			}
 		}
 	}
 	return nil
