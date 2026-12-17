@@ -356,7 +356,10 @@ func (lf *LazyFrame) CollectChunksFunc(fn func(*Frame) error) error {
 }
 
 // CollectChunksFuncContext is CollectChunksFunc with a context:
-// canceling ctx stops the scan and returns ctx's error.
+// canceling ctx stops the scan and returns ctx's error. A nil return
+// means the plan ran to its end with ctx still live; cancellation
+// that arrives while the last of it runs is reported, even when every
+// batch had already reached fn or there were none.
 func (lf *LazyFrame) CollectChunksFuncContext(ctx context.Context, fn func(*Frame) error) error {
 	plan := Optimize(lf.plan)
 	op, err := Compile(plan)
@@ -374,7 +377,13 @@ func (lf *LazyFrame) CollectChunksFuncContext(ctx context.Context, fn func(*Fram
 		}
 		batch, err := op.Next(ctx)
 		if err == io.EOF {
-			return nil
+			// And once more at the end: the operators look at ctx
+			// before they work, not after, so a plan canceled during
+			// its last step (a blocking operator's compute, a scan's
+			// final read) still ends in EOF. With no batch left to
+			// bring control back to the check above, this is the only
+			// place that sees it.
+			return ctx.Err()
 		}
 		if err != nil {
 			return err

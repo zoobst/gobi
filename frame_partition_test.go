@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -386,5 +387,76 @@ func TestCollectChunksFuncContext_CancelAtEnd(t *testing.T) {
 	})
 	if calls != 1 || !errors.Is(err, context.Canceled) {
 		t.Errorf("calls %d, err = %v; want 1 call and context.Canceled", calls, err)
+	}
+}
+
+// selectsBatch is a context for which a scan's select always takes
+// the batch channel: Done never fires, and Err reports what the test
+// set. A real context gets there by chance, when cancellation and the
+// scan's last batch are ready together; this makes that deterministic.
+// inSelect receives once per Done call, which the scan makes as it
+// enters its select, after its own Err check.
+type selectsBatch struct {
+	context.Context
+	canceled atomic.Bool
+	inSelect chan struct{}
+}
+
+func (c *selectsBatch) Done() <-chan struct{} {
+	c.inSelect <- struct{}{}
+	return nil
+}
+
+func (c *selectsBatch) Err() error {
+	if c.canceled.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+// TestCollectChunksFuncContext_CancelWithNoRows — a plan canceled
+// while it runs, whose result is then empty, reports the cancellation:
+// with no batch to hand over, the end of the stream is the only place
+// left to notice it.
+func TestCollectChunksFuncContext_CancelWithNoRows(t *testing.T) {
+	f := frameT(t,
+		NewInt64Series("k", []int64{1, 1, 2}, nil),
+		NewInt64Series("x", []int64{1, 2, 3}, nil))
+	for _, tc := range []struct {
+		name string
+		cond Expr
+	}{
+		{"streaming filter", Col("x").Lt(Lit(int64(0)))},
+		{"materialized filter", Col("x").Sum().Over("k").Lt(Lit(int64(0)))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &selectsBatch{Context: context.Background(), inSelect: make(chan struct{}, 16)}
+			// The scan hands over its one batch, waits until the plan
+			// has come back for more (the second select), and only then
+			// cancels and ends: every check the operators make on the
+			// way in has already passed.
+			scan := NewScanNode("test", f.Schema(), nil, WithStreamRead(func(cb func(*Frame) error) error {
+				if err := cb(f); err != nil {
+					return err
+				}
+				for range 2 {
+					select {
+					case <-ctx.inSelect:
+					case <-time.After(10 * time.Second):
+						return errors.New("the plan never asked for a second batch")
+					}
+				}
+				ctx.canceled.Store(true)
+				return nil
+			}))
+			calls := 0
+			err := NewLazyFrame(scan).Filter(tc.cond).CollectChunksFuncContext(ctx, func(*Frame) error {
+				calls++
+				return nil
+			})
+			if calls != 0 || !errors.Is(err, context.Canceled) {
+				t.Errorf("calls %d, err = %v; want no calls and context.Canceled", calls, err)
+			}
+		})
 	}
 }

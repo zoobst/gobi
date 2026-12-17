@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 
 	"github.com/apache/arrow-go/v18/arrow"
 
@@ -23,7 +24,9 @@ import (
 // it is replacing — ScanFile(p)…SinkFile(p) rewrites p in place.
 // A replaced file keeps its permission bits (its owner becomes the
 // writing process's, as for any newly created file); the temporary
-// file is readable only by its owner while it is written.
+// file is readable only by its owner while it is written. Its name is
+// short and not built from path's, so any name WriteFile accepts
+// works here too.
 func SinkFile(lf *gobi.LazyFrame, path string, opts *WriteOptions) (*FileStats, error) {
 	tmp, err := createBeside(path, 0o600)
 	if err != nil {
@@ -58,10 +61,13 @@ func SinkFile(lf *gobi.LazyFrame, path string, opts *WriteOptions) (*FileStats, 
 
 // createBeside creates a new, uniquely named file next to path (same
 // directory, so a rename onto path stays on one filesystem) with the
-// given permissions, less the umask.
+// given permissions, less the umask. The name is fixed-length and
+// independent of path's: appending a suffix to path's own name would
+// push one near the filesystem's limit (255 bytes on most) past it.
 func createBeside(path string, perm fs.FileMode) (*os.File, error) {
+	dir := filepath.Dir(path)
 	for range 100 {
-		name := fmt.Sprintf("%s.%08x.tmp", path, rand.Uint32())
+		name := filepath.Join(dir, fmt.Sprintf(".gobi-sink-%016x.tmp", rand.Uint64()))
 		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
 		if errors.Is(err, fs.ErrExist) {
 			continue

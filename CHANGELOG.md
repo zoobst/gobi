@@ -102,7 +102,8 @@ introduce breaking changes; check this file when upgrading.
   - **Errors:** an error from `fn` comes back wrapped in the new
     `ErrChunksAborted`.
   - **Cancellation:** a canceled context returns its error even when
-    the plan had just finished, such as a satisfied `Limit`.
+    the plan had just finished, such as a satisfied `Limit`, or when
+    the canceled run produced no rows at all.
 - **`parquetio.Sink(lf, w, opts)` / `SinkFile(lf, path, opts)`** stream
   a plan into a Parquet file through a `Writer`, without collecting it,
   like Polars' `sink_parquet`.
@@ -123,6 +124,9 @@ introduce breaking changes; check this file when upgrading.
       `ScanFile(p)…SinkFile(p)` rewrites `p` in place.
     - A replaced file keeps its permission bits. The temporary file is
       created owner-only (0600) and widened only once it is complete.
+    - The temporary file's name is short and independent of the
+      destination's, so a destination name at the filesystem's limit
+      (255 bytes) works as it does with `WriteFile`.
 
 ### Changed
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -221,5 +222,45 @@ func TestWrite_DuplicateNamesKeepOwnNullability(t *testing.T) {
 	}
 	if _, err := w.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestSinkFile_LongFileName — SinkFile takes any name WriteFile does,
+// up to the filesystem's limit: its temporary file's name isn't built
+// from the destination's.
+func TestSinkFile_LongFileName(t *testing.T) {
+	in := sinkFixture(t, 500)
+	dir := filepath.Dir(in)
+	long := filepath.Join(dir, strings.Repeat("n", 255-len(".parquet"))+".parquet")
+	src, err := parquetio.ReadFile(in, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Release()
+	if err := parquetio.WriteFile(src, long, nil); err != nil {
+		t.Skipf("this filesystem refuses a 255-byte name: %v", err)
+	}
+	if err := os.Remove(long); err != nil {
+		t.Fatal(err)
+	}
+
+	// A new destination, then the same file rewritten in place.
+	for i, from := range []string{in, long} {
+		stats, err := parquetio.SinkFile(parquetio.ScanFile(from, nil), long, nil)
+		if err != nil {
+			t.Fatalf("SinkFile %d: %v", i, err)
+		}
+		if stats.NumRows != 500 {
+			t.Errorf("wrote %d rows, want 500", stats.NumRows)
+		}
+		noTempFiles(t, dir)
+	}
+	got, err := parquetio.ReadFile(long, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Release()
+	if got.NumRows() != 500 {
+		t.Errorf("read back %d rows, want 500", got.NumRows())
 	}
 }
