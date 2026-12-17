@@ -4242,15 +4242,15 @@ row)` and through the worker via a one-time `rows := *msg.rows`
   of the shape `Col(a) OP lit AND Col(b) OP lit AND …` now evaluate
   in a single row-loop with short-circuit on the first false, rather
   than materializing one Boolean Series per comparison + one more
-  per AND. On a 2M-row bbox filter (`lat >= a AND lat <= b AND lon
-
-  > = c AND lon <= d`), filter cost dropped from ~98 ms to ~44 ms
-(~55% faster) on Apple M3 Pro / Go 1.26. Predicates that don't
-match the fused shape (column-vs-column comparisons, string
-equality, OR branches, single leaves) fall through to the general
-`Expr.Eval`path unchanged. Null propagation contract preserved:
-any leaf null on a row surfaces as a null in the mask, which`Frame.Filter` treats as false — same behavior as the pre-fusion
-  > path.
+  per AND. On a 2M-row bbox filter
+  (`lat >= a AND lat <= b AND lon >= c AND lon <= d`), filter cost
+  dropped from ~98 ms to ~44 ms (~55% faster) on Apple M3 Pro /
+  Go 1.26. Predicates that don't match the fused shape
+  (column-vs-column comparisons, string equality, OR branches,
+  single leaves) fall through to the general `Expr.Eval` path
+  unchanged. Null propagation contract preserved: any leaf null on a
+  row surfaces as a null in the mask, which `Frame.Filter` treats as
+  false — same behavior as the pre-fusion path.
 
 - **Scalar-comparison fast path covers `Ne` / `Le` / `Ge`.** The
   `binOpNode.Eval` fast path that skips literal-broadcasting for
